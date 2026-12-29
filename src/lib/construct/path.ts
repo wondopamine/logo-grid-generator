@@ -9,16 +9,28 @@ export const num = (v: number) => {
 const at = (c: CircleShape, a: number): Pt => ({ x: c.cx + c.r * Math.cos(a), y: c.cy + c.r * Math.sin(a) });
 const xy = (p: Pt) => `${num(p.x)} ${num(p.y)}`;
 
+/**
+ * An SVG arc gives its circle only through its ends and radius. The closer it
+ * is to a half turn, the further rounding those moves the centre: up to a
+ * whole unit. So longer arcs are written in parts of at most a third of a turn.
+ */
+const LONGEST_ARC = TAU / 3 + 1e-6;
+
+function arcPath(c: CircleShape, dir: 1 | -1, a0: number, span: number, parts: number, end: Pt): string {
+  const r = num(c.r);
+  let d = "";
+  for (let k = 1; k <= parts; k++) d += `A${r} ${r} 0 0 ${dir > 0 ? 1 : 0} ${xy(k === parts ? end : at(c, a0 + (dir * span * k) / parts))}`;
+  return d;
+}
+
 /** SVG path data for one loop. Only M, L, A and Z are used, so arcs stay true arcs. */
 export function loopPath(model: LogoModel, loop: Loop): string {
   const { shapes } = model;
   if (loop.closed && loop.segments.length === 1) {
-    const c = shapes[loop.segments[0].shape] as CircleShape;
-    const sweep = loop.segments[0].dir > 0 ? 1 : 0;
-    const r = num(c.r);
-    const east = { x: c.cx + c.r, y: c.cy };
-    const west = { x: c.cx - c.r, y: c.cy };
-    return `M${xy(east)}A${r} ${r} 0 0 ${sweep} ${xy(west)}A${r} ${r} 0 0 ${sweep} ${xy(east)}Z`;
+    const [{ shape, dir }] = loop.segments;
+    const c = shapes[shape] as CircleShape;
+    // Quarter turns, so that the points a designer finds on the circle are its extremes.
+    return `M${xy(at(c, 0))}${arcPath(c, dir, 0, TAU, 4, at(c, 0))}Z`;
   }
 
   let d = "";
@@ -32,14 +44,8 @@ export function loopPath(model: LogoModel, loop: Loop): string {
       return;
     }
     const span = arcSpan(shape, segment.dir, ends.from, ends.to);
-    const r = num(shape.r);
-    const sweep = segment.dir > 0 ? 1 : 0;
-    // Arcs past a half turn are ambiguous from their endpoints alone, so split them.
-    if (span > Math.PI * 0.999) {
-      const a0 = Math.atan2(ends.from.y - shape.cy, ends.from.x - shape.cx);
-      d += `A${r} ${r} 0 0 ${sweep} ${xy(at(shape, a0 + (segment.dir * span) / 2))}`;
-    }
-    d += `A${r} ${r} 0 0 ${sweep} ${xy(ends.to)}`;
+    const a0 = Math.atan2(ends.from.y - shape.cy, ends.from.x - shape.cx);
+    d += arcPath(shape, segment.dir, a0, span, Math.max(1, Math.ceil(span / LONGEST_ARC)), ends.to);
   });
   return loop.closed ? `${d}Z` : d;
 }

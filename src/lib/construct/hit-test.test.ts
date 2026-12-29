@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ringWithDot, roundedSquare } from "./fixtures";
-import { hitShapes, shapeOutline } from "./hit-test";
+import { hitShapes, shapeOutline, wholeCircles } from "./hit-test";
 import type { GuideItem } from "./types";
 
 const model = ringWithDot();
@@ -39,5 +39,14 @@ describe("shapeOutline", () => {
   it("covers every stretch a shared circle draws", () => {
     expect(shapeOutline(model, "dot").match(/M/g)).toHaveLength(2);
     expect(shapeOutline(model, "outer").match(/M/g)).toHaveLength(1);
+  });
+});
+
+describe("circles that read as shapes", () => {
+  it("come smallest first, without those that only lend the logo a curve", () => {
+    const radii = wholeCircles(ringWithDot()).map((c) => c.r);
+    expect(radii).toHaveLength(3);
+    expect(radii).toEqual([...radii].sort((a, b) => a - b));
+    expect(wholeCircles(roundedSquare())).toEqual([]);
   });
 });

@@ -111,7 +111,7 @@ function mix(from: string, to: string, amount: number): string {
  * One colour for a mark with several layers would turn stacked shapes into a
  * single blob, so upper layers step towards the background as tints instead.
  */
-function layerColor(layer: ModelLayer, style: PresentationStyle, index: number): string {
+export function layerColor(layer: ModelLayer, style: PresentationStyle, index: number): string {
   if (!style.logoColor) return layer.color;
   return index === 0 ? style.logoColor : mix(style.logoColor, style.background ?? "#ffffff", index % 2 ? 0.55 : 0.25);
 }

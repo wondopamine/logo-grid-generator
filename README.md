@@ -19,6 +19,7 @@ Everything runs in the browser. Uploads are not sent anywhere.
 | Key | Action |
 | --- | --- |
 | V, C, R | Select, draw a circle, draw a rectangle |
+| Click again | Select the shape underneath |
 | Alt while dragging | The opposite of the Snap switch |
 | Shift while dragging | Keep the direction or proportion, turn in steps of 15° |
 | Esc | Cancel the drag |

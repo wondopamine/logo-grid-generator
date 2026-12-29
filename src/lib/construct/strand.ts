@@ -2,7 +2,7 @@
 import { circleThrough, momentsOf } from "./circle-fit";
 import { dist, distanceToShape, resolveJoint, signedAngle, smoothGap } from "./geometry";
 import { edgeLength, judge, recut, sampleAt, settle, turnAt, type Draft, type Edge, type Judgement, type Strand } from "./draft";
-import { makeCourse, segmentCourse, type AxisEnds, type Course, type Limits, type Piece, type PieceShape } from "./segment";
+import { isStrokeEnd, makeCourse, segmentCourse, sideAt, type AxisEnds, type Course, type Limits, type Piece, type PieceShape } from "./segment";
 import { mirrorShape } from "./solver";
 import type { Joint, Pt, Shape, TracedPath } from "./types";
 
@@ -220,7 +220,11 @@ function isBlunting(draft: Draft, i: number, limits: StrandLimits): boolean {
   const n = strand.edges.length;
   const edge = strand.edges[i];
   if (edgeLength(strand, edge) > 2 * limits.grain || (!strand.course.closed && (i === 0 || i === n - 1))) return false;
-  const beside = [strand.edges[(i - 1 + n) % n], strand.edges[(i + 1) % n]].map((e) => draft.shapes[e.shape]);
+  const [before, after] = [strand.edges[(i - 1 + n) % n], strand.edges[(i + 1) % n]];
+  const side = ({ shape, dir }: Edge, k: number) => sideAt(draft.shapes[shape], dir, sampleAt(strand.course, k));
+  const beside = [before, after].map((e) => draft.shapes[e.shape]);
+  const back = Math.min(before.to - before.from, after.to - after.from);
+  if (isStrokeEnd(side(before, edge.from), side(after, edge.to), distanceToShape(beside[1], sampleAt(strand.course, edge.from - back)), limits)) return false;
   for (let k = edge.from; k <= edge.to; k++) {
     const p = sampleAt(strand.course, k);
     if (Math.min(...beside.map((s) => distanceToShape(s, p))) > limits.blunting) return false;
@@ -387,6 +391,7 @@ export function fitStrand(path: TracedPath, id: string, layer: number, limits: S
   const axis: AxisEnds | undefined = symmetric ? { x: mirrorX!, start: true, end: path.closed } : undefined;
   let fallback: FittedStrand | null = null;
   let strictness = 1;
+  let fewest = Infinity;
   const rounds = 4;
   for (let round = 0; round < rounds; round++, strictness *= 0.65) {
     const tight = { ...limits, tolerance: limits.tolerance * strictness };
@@ -395,6 +400,9 @@ export function fitStrand(path: TracedPath, id: string, layer: number, limits: S
     const chain = symmetric ? mirroredChain(pieces, symmetric.half, path.closed, mirrorX!) : chainOf(pieces);
     const n = chain.edges.length;
     if (path.closed && n < 2) continue;
+    // What takes many times the shapes to follow a little closer is noise.
+    if (n > 3 * fewest && fallback && strainOf(fallback) < 1000) break;
+    fewest = Math.min(fewest, n);
     let draft: Draft = {
       strands: [{ ...base, edges: chain.edges, joints: Array.from({ length: path.closed ? n : n - 1 }, () => "corner") }],
       shapes: chain.shapes,

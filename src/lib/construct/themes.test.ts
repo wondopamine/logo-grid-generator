@@ -25,8 +25,10 @@ describe("changing theme", () => {
     expect(applyTheme(night, theme("white"), ["#111111"]).logoColor).toBeNull();
   });
 
-  it("keeps a colour the user picked", () => {
-    const style = { ...defaultStyle(["#111111"], "solid"), logoColor: "#ff6600" };
-    expect(applyTheme(style, theme("blueprint"), ["#111111"]).logoColor).toBe("#ff6600");
+  it("keeps a colour the user picked, also when a theme would have picked the same", () => {
+    for (const logoColor of ["#ff6600", "#ffffff", theme("night").ink]) {
+      const style = { ...defaultStyle(["#111111"], "solid"), logoColor, standIn: false };
+      expect(applyTheme(style, theme("blueprint"), ["#111111"])).toMatchObject({ logoColor, standIn: false });
+    }
   });
 });

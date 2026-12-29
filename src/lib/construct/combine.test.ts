@@ -5,7 +5,7 @@ import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist } from "./geometry";
 import { layerPath, modelBounds, sampleLoop } from "./path";
 import { seeded } from "./test-raster";
-import type { LogoModel, Pt } from "./types";
+import { PHI, type LogoModel, type Pt } from "./types";
 
 const EMPTY: LogoModel = { shapes: {}, layers: [], mirrorX: null, pairs: [] };
 const circle = (id: string, op: AddedOp, cx: number, cy: number, r: number): AddedCircle => ({ id, kind: "circle", op, cx, cy, r });
@@ -27,16 +27,40 @@ const area = (model: LogoModel) =>
 
 const shapeCount = (model: LogoModel) => model.layers.flatMap((l) => l.loops).map((l) => l.segments.length);
 
-const insidePolygons = (model: LogoModel, p: Pt) => {
-  let inside = false;
-  for (const loop of model.layers[0]?.loops ?? []) {
-    const pts = sampleLoop(model, loop, 1);
-    pts.forEach((a, i) => {
-      const b = pts[(i + 1) % pts.length];
-      if (a.y > p.y !== b.y > p.y && p.x < a.x + ((p.y - a.y) / (b.y - a.y)) * (b.x - a.x)) inside = !inside;
-    });
-  }
-  return inside;
+/** Distance from `p` to a chain of points. */
+const distanceTo = (points: Pt[], closed: boolean, p: Pt) =>
+  points.reduce((least, a, i) => {
+    const b = points[i + 1] ?? (closed ? points[0] : a);
+    const [dx, dy] = [b.x - a.x, b.y - a.y];
+    const u = Math.min(1, Math.max(0, ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+    return Math.min(least, Math.hypot(p.x - a.x - u * dx, p.y - a.y - u * dy));
+  }, Infinity);
+
+/** Whether the first layer has ink at a point: fills by the even-odd rule, strokes with round caps and joins. */
+const inkOf = (model: LogoModel, step = 1) => {
+  const layer = model.layers[0];
+  const loops = (layer?.loops ?? []).map((loop) => ({ closed: loop.closed, points: sampleLoop(model, loop, step) }));
+  return (p: Pt) => {
+    if (layer?.mode === "stroke") return loops.some(({ points, closed }) => distanceTo(points, closed, p) < layer.strokeWidth / 2);
+    let inside = false;
+    for (const { points } of loops) {
+      points.forEach((a, i) => {
+        const b = points[(i + 1) % points.length];
+        if (a.y > p.y !== b.y > p.y && p.x < a.x + ((p.y - a.y) / (b.y - a.y)) * (b.x - a.x)) inside = !inside;
+      });
+    }
+    return inside;
+  };
+};
+
+/** Signed distance from an added shape's outline, negative inside. */
+const depth = (o: AddedShape, p: Pt): number => {
+  const [dx, dy] = [p.x - o.cx, p.y - o.cy];
+  if (o.kind === "circle") return Math.hypot(dx, dy) - o.r;
+  const radius = Math.min(o.radius, o.width / 2, o.height / 2);
+  const qx = Math.abs(dx * Math.cos(o.angle) + dy * Math.sin(o.angle)) - o.width / 2 + radius;
+  const qy = Math.abs(dy * Math.cos(o.angle) - dx * Math.sin(o.angle)) - o.height / 2 + radius;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - radius;
 };
 
 describe("starting from nothing", () => {
@@ -93,6 +117,62 @@ describe("relations", () => {
   });
 });
 
+describe("shapes that touch", () => {
+  const golden = [-2, -1, 0, 1, 2].map((k) => 46.687370800100936 * PHI ** k);
+  const columns = [-3, -1, 0, 2, 4].map((k) => 500 + (k * 80) / 3);
+  const directions = Array.from({ length: 8 }, (_, k) => (k * Math.PI) / 4);
+
+  /** Every pair of sizes, in every direction, on a few columns of the grid. */
+  const eachPair = (gap: (r: number, s: number) => number, check: (a: AddedCircle, b: AddedCircle) => void) => {
+    for (const r of golden) for (const s of golden) for (const cx of columns) for (const turn of directions) {
+      const d = gap(r, s);
+      if (d > 1) check(circle("a", "add", cx, 500, r), circle("b", "add", cx + d * Math.cos(turn), 500 + d * Math.sin(turn), s));
+    }
+  };
+
+  it("adds and cuts circles that touch from outside", () => {
+    eachPair((r, s) => r + s, (a, b) => {
+      const note = JSON.stringify([a, b]);
+      expect(shapeCount(combineShapes(EMPTY, [a, b])), note).toEqual([1, 1]);
+      expect(Object.keys(combineShapes(EMPTY, [a, { ...b, op: "cut" }]).shapes), note).toEqual(["a"]);
+      expect(combineShapes(EMPTY, [a, { ...b, op: "intersect" }]).shapes, note).toEqual({});
+    });
+  });
+
+  it("adds and cuts circles that touch from inside", () => {
+    eachPair((r, s) => r - s, (a, b) => {
+      const note = JSON.stringify([a, b]);
+      expect(Object.keys(combineShapes(EMPTY, [a, b]).shapes), note).toEqual(["a"]);
+      const crescent = combineShapes(EMPTY, [a, { ...b, op: "cut" }]);
+      expect(crescent.layers[0].loops.map((l) => l.segments), note).toEqual([[{ shape: "a", dir: 1 }], [{ shape: "b", dir: -1 }]]);
+      // Filling it again with the same circle leaves that circle and nothing of the cut.
+      expect(shapeCount(combineShapes(EMPTY, [a, { ...b, op: "cut" }, { ...a, id: "c" }])), note).toEqual([1]);
+    });
+  });
+
+  it("keeps a ball whose rim carries the corner of a stem", () => {
+    const m = 80 / 3;
+    for (let gx = -4; gx <= 4; gx++) {
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1]]) {
+        const [cx, cy, r] = [500 + gx * m, 500 - 4 * m, 2 * m];
+        const [px, py] = [cx + dx * r, cy + dy * r];
+        const model = combineShapes(EMPTY, [
+          rect("base", "add", px + m, py + 4 * m, 4 * m, 2 * m),
+          circle("ball", "add", cx, cy, r),
+          rect("stem", "add", px + m / 2, py + 1.5 * m, m, 3 * m),
+        ]);
+        const ink = inkOf(model);
+        expect(ink({ x: cx + 1, y: cy - 1 }), JSON.stringify({ gx, dx, dy })).toBe(true);
+        expect(ink({ x: px + m / 2, y: py + 2.5 * m })).toBe(true);
+        // An arc that starts and ends in one place would be drawn as nothing.
+        for (const loop of model.layers[0].loops) {
+          if (loop.segments.length > 1) loop.joints.forEach((j, i) => expect(dist(j, loop.joints[(i + 1) % loop.joints.length])).toBeGreaterThan(1e-3));
+        }
+      }
+    }
+  });
+});
+
 describe("rectangles", () => {
   it("adds sharp, rounded and rotated ones", () => {
     expect(area(combineShapes(EMPTY, [rect("r", "add", 500, 500, 300, 200)]))).toBeCloseTo(60000, -1);
@@ -111,7 +191,24 @@ describe("rectangles", () => {
   it("shares an edge cleanly", () => {
     const model = combineShapes(EMPTY, [rect("a", "add", 400, 500, 200), rect("b", "add", 600, 500, 200)]);
     expect(area(model)).toBeCloseTo(80000, -1);
-    expect(model.layers[0].loops).toHaveLength(1);
+    expect(shapeCount(model)).toEqual([4]);
+    expect(model.layers[0].loops[0].joints).toHaveLength(4);
+    expect(Object.keys(model.shapes)).toHaveLength(4);
+  });
+
+  it("names a joined edge after the longer part", () => {
+    const model = combineShapes(EMPTY, [rect("short", "add", 400, 500, 100), rect("long", "add", 600, 500, 300, 100)]);
+    expect(Object.keys(model.shapes).sort()).toEqual(["long:bottom", "long:right", "long:top", "short:left"]);
+  });
+
+  it("draws equal arcs as one", () => {
+    const pill = combineShapes(EMPTY, [rect("r", "add", 500, 500, 400, 100, 999)]);
+    expect(Object.values(pill.shapes).map((s) => s.kind).sort()).toEqual(["circle", "circle", "line", "line"]);
+    expect(shapeCount(pill)).toEqual([4]);
+    expect(shapeCount(combineShapes(EMPTY, [rect("r", "add", 500, 500, 100, 100, 50)]))).toEqual([1]);
+    // A half disc on the end of a bar, both of the same height.
+    const byHand = combineShapes(EMPTY, [rect("bar", "add", 500, 500, 300, 100), circle("end", "add", 650, 500, 50)]);
+    expect(shapeCount(byHand)).toEqual([4]);
   });
 });
 
@@ -126,6 +223,11 @@ describe("on an uploaded logo", () => {
     expect(Object.keys(cut.shapes)).toHaveLength(4);
   });
 
+  it("lists shapes in the order they came in", () => {
+    const model = combineShapes(ringWithDot(), [circle("b", "cut", 260, 640, 70), circle("a", "cut", 740, 640, 70)]);
+    expect(Object.keys(model.shapes)).toEqual(["outer", "inner", "dot", "b", "a"]);
+  });
+
   it("guides change nothing", () => {
     const model = roundedSquare();
     expect(combineShapes(model, [circle("g", "guide", 500, 500, 100)])).toBe(model);
@@ -137,8 +239,9 @@ describe("on an uploaded logo", () => {
     expect(cut.layers[0].loops[0].joints.filter((j) => j.kind === "corner")).toHaveLength(2);
   });
 
-  it("trims and extends even-width strokes", () => {
-    const cut = combineShapes(lineS(), [circle("gap", "cut", 500, 500, 60)]);
+  it("trims and extends the centre line of even-width strokes", () => {
+    const cut = combineShapes(lineS(), [circle("gap", "cut", 500, 500, 60)], { strokes: "centre" });
+    expect(cut.layers[0].mode).toBe("stroke");
     expect(cut.layers[0].loops).toHaveLength(2);
     expect(cut.layers[0].loops.every((l) => !l.closed)).toBe(true);
     const plus = combineShapes(lineS(), [circle("dot", "add", 500, 500, 60)]);
@@ -146,7 +249,142 @@ describe("on an uploaded logo", () => {
   });
 });
 
+describe("cutting strokes", () => {
+  const drawn = (width: number, loops: LogoModel["layers"][0]["loops"], shapes: LogoModel["shapes"]): LogoModel => ({
+    ...EMPTY,
+    shapes,
+    layers: [{ id: "pen", color: "#123456", mode: "stroke", strokeWidth: width, loops }],
+  });
+  const bar = () =>
+    drawn(20, [{ id: "bar", closed: false, segments: [{ shape: "l", dir: 1 }], joints: [], start: { x: 300, y: 500 }, end: { x: 700, y: 500 } }], {
+      l: { id: "l", kind: "line", angle: -Math.PI / 2, offset: -500 },
+    });
+
+  it("removes exactly what the shape covers", () => {
+    const model = combineShapes(bar(), [rect("gap", "cut", 500, 500, 60, 100)]);
+    expect(model.layers[0]).toMatchObject({ id: "pen", color: "#123456", mode: "fill" });
+    const ink = inkOf(model);
+    expect([469.9, 470.1, 529.9, 530.1].map((x) => ink({ x, y: 500 }))).toEqual([true, false, false, true]);
+    // The far ends keep their round caps, the cut ones are square.
+    expect(area(model)).toBeCloseTo(340 * 20 + Math.PI * 100, -1);
+    expect(shapeCount(model)).toEqual([4, 4]);
+  });
+
+  it("cuts along a stroke without reaching its middle", () => {
+    const model = combineShapes(bar(), [rect("shave", "cut", 500, 480, 60, 34)]);
+    const ink = inkOf(model);
+    expect([496.9, 497.1].map((y) => ink({ x: 500, y }))).toEqual([false, true]);
+    expect(area(model)).toBeCloseTo(400 * 20 + Math.PI * 100 - 60 * 7, -1);
+  });
+
+  it("bounds a curved stroke by circles around the same centre", () => {
+    const model = combineShapes(lineS(), [circle("gap", "cut", 500, 500, 60)]);
+    const radii = Object.values(model.shapes).flatMap((s) => (s.kind === "circle" ? [s.r] : []));
+    expect([...new Set(radii)].sort((a, b) => a - b)).toEqual([20, 60, 130, 170]);
+  });
+
+  it("leaves strokes that nothing cuts into as they are", () => {
+    for (const strokes of ["outline", "centre"] as const) {
+      const far = combineShapes(lineS(), [circle("far", "cut", 100, 100, 50), circle("touching", "cut", 720, 350, 50), circle("all", "intersect", 500, 500, 450)], { strokes });
+      expect(far.layers[0]).toEqual(lineS().layers[0]);
+      const more = combineShapes(lineS(), [circle("dot", "add", 500, 500, 60)], { strokes });
+      expect(more.layers[0]).toMatchObject({ mode: "stroke", strokeWidth: 40 });
+    }
+  });
+
+  it("adds with the same pen after a cut", () => {
+    const model = combineShapes(bar(), [rect("gap", "cut", 500, 500, 60, 100), circle("ring", "add", 500, 500, 100)]);
+    const ink = inkOf(model);
+    expect([385, 415, 500, 585].map((x) => ink({ x, y: 500 }))).toEqual([true, true, false, true]);
+    expect([389.5, 390.5, 409.5, 410.5].map((up) => ink({ x: 500, y: up }))).toEqual([false, true, true, false]);
+  });
+
+  it("handles closed loops, sharp corners, crossings and curves tighter than the pen", () => {
+    const line = (id: string, a: Pt, b: Pt) => {
+      const angle = Math.atan2(b.y - a.y, b.x - a.x) - Math.PI / 2;
+      return { id, kind: "line" as const, angle, offset: a.x * Math.cos(angle) + a.y * Math.sin(angle) };
+    };
+    // A bow tie: four corners and a crossing.
+    const p = [{ x: 350, y: 400 }, { x: 650, y: 600 }, { x: 650, y: 400 }, { x: 350, y: 600 }];
+    const tie = drawn(
+      30,
+      [{ id: "tie", closed: true, segments: p.map((_, i) => ({ shape: `t${i}`, dir: 1 })), joints: p.map((_, i) => ({ kind: "corner", ...p[(i + 1) % 4] })) }],
+      Object.fromEntries(p.map((a, i) => [`t${i}`, line(`t${i}`, a, p[(i + 1) % 4])])),
+    );
+    // A hairpin that turns on a radius of 5 under a pen that reaches 12 to each side.
+    const hairpin = drawn(
+      24,
+      [
+        {
+          id: "pin",
+          closed: false,
+          segments: [{ shape: "up", dir: 1 }, { shape: "bend", dir: 1 }, { shape: "down", dir: 1 }],
+          joints: [{ kind: "smooth", x: 495, y: 400 }, { kind: "smooth", x: 505, y: 400 }],
+          start: { x: 495, y: 600 },
+          end: { x: 505, y: 520 },
+        },
+      ],
+      {
+        up: line("up", { x: 495, y: 600 }, { x: 495, y: 400 }),
+        bend: { id: "bend", kind: "circle", cx: 500, cy: 400, r: 5 },
+        down: line("down", { x: 505, y: 400 }, { x: 505, y: 520 }),
+      },
+    );
+    const dot = drawn(24, [{ id: "dot", closed: true, segments: [{ shape: "o", dir: -1 }], joints: [] }], { o: { id: "o", kind: "circle", cx: 500, cy: 500, r: 8 } });
+    const random = seeded(5);
+    for (const model of [tie, hairpin, dot]) {
+      const before = inkOf(model);
+      for (const tool of [rect("t", "cut", 500, 500, 40, 300), circle("t", "cut", 500, 400, 12), circle("t", "intersect", 505, 505, 30), rect("t", "cut", 350, 400, 30, 30, 0, 0.4)]) {
+        const cut = combineShapes(model, [tool]);
+        const after = inkOf(cut, 0.25);
+        for (let k = 0; k < 400; k++) {
+          const at = { x: 330 + random() * 340, y: 380 + random() * 240 };
+          if (Math.abs(depth(tool, at)) < 0.1 || model.layers[0].loops.some((l) => Math.abs(distanceTo(sampleLoop(model, l, 0.5), l.closed, at) - model.layers[0].strokeWidth / 2) < 0.1)) continue;
+          const kept = tool.op === "cut" ? depth(tool, at) > 0 : depth(tool, at) < 0;
+          expect(after(at), JSON.stringify({ loop: model.layers[0].loops[0].id, tool, at })).toBe(before(at) && kept);
+        }
+      }
+    }
+  });
+});
+
 describe("any arrangement", () => {
+  it("survives shapes that share points, edges and circles with each other", () => {
+    const random = seeded(11);
+    const one = <T,>(from: readonly T[]): T => from[Math.floor(random() * from.length)];
+    const sizes = [80 / 3, 160 / 3, 80, 160, 28.854381998, 46.687370800100936, 75.54175279993271, 122.22912360003365];
+    const turns = Array.from({ length: 8 }, (_, k) => (k * Math.PI) / 4);
+    const spots = (s: AddedShape): Pt[] =>
+      s.kind === "circle"
+        ? [{ x: s.cx, y: s.cy }, ...turns.map((a) => ({ x: s.cx + s.r * Math.cos(a), y: s.cy + s.r * Math.sin(a) }))]
+        : [-1, 0, 1].flatMap((sx) => [-1, 0, 1].map((sy) => ({ x: s.cx + (sx * s.width) / 2, y: s.cy + (sy * s.height) / 2 })));
+    for (let trial = 0; trial < 400; trial++) {
+      const ops: AddedShape[] = [];
+      for (let i = 0; i < 5; i++) {
+        const op: AddedOp = i === 0 ? "add" : one(["add", "add", "cut", "intersect"]);
+        const last = i === 0 ? circle("", "add", 500, 500, 80) : one(ops);
+        const at = one(spots(last));
+        const [w, h, a] = [one(sizes), one(sizes), one(turns)];
+        const kind = random();
+        ops.push(
+          kind < 0.12
+            ? { ...last, id: `s${i}`, op }
+            : kind < 0.55
+              ? circle(`s${i}`, op, at.x + w * Math.cos(a), at.y + w * Math.sin(a), w)
+              : rect(`s${i}`, op, at.x + (one([-1, 0, 1]) * w) / 2, at.y + (one([-1, 0, 1]) * h) / 2, w, h, one([0, 0, 999])),
+        );
+      }
+      const model = combineShapes(EMPTY, ops);
+      const ink = inkOf(model);
+      const probes = ops.flatMap((o) => spots(o).map((q) => ({ x: q.x + random() * 8 - 4, y: q.y + random() * 8 - 4 })));
+      for (const p of probes) {
+        if (ops.some((o) => Math.abs(depth(o, p)) < 0.2)) continue;
+        const expected = ops.reduce((on, o) => (o.op === "add" ? on || depth(o, p) < 0 : on && depth(o, p) < 0 === (o.op === "intersect")), false);
+        expect(ink(p), `trial ${trial}: ${JSON.stringify({ p, ops })}`).toBe(expected);
+      }
+    }
+  });
+
   it("matches point-by-point boolean logic for random shapes, and every loop closes", () => {
     const random = seeded(42);
     const pick = (lo: number, hi: number) => lo + random() * (hi - lo);
@@ -164,24 +402,18 @@ describe("any arrangement", () => {
         const pts = sampleLoop(model, loop, 2);
         pts.forEach((p, i) => expect(dist(p, pts[(i + 1) % pts.length])).toBeLessThan(2.1));
       }
+      const ink = inkOf(model);
       for (let k = 0; k < 60; k++) {
         const p = { x: pick(150, 850) + 0.137, y: pick(150, 850) + 0.271 };
         let expected = false;
         let nearEdge = false;
         for (const o of ops) {
-          let d: number;
-          if (o.kind === "circle") d = Math.hypot(p.x - o.cx, p.y - o.cy) - o.r;
-          else {
-            const radius = Math.min(o.radius, o.width / 2, o.height / 2);
-            const qx = Math.abs(p.x - o.cx) - o.width / 2 + radius;
-            const qy = Math.abs(p.y - o.cy) - o.height / 2 + radius;
-            d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - radius;
-          }
+          const d = depth(o, p);
           if (Math.abs(d) < 1.5) nearEdge = true;
           const inside = d < 0;
           expected = o.op === "add" ? expected || inside : o.op === "cut" ? expected && !inside : expected && inside;
         }
-        if (!nearEdge) expect(insidePolygons(model, p), `trial ${trial}: ${JSON.stringify({ p, ops })}`).toBe(expected);
+        if (!nearEdge) expect(ink(p), `trial ${trial}: ${JSON.stringify({ p, ops })}`).toBe(expected);
       }
     }
   });

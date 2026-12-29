@@ -10,6 +10,7 @@ import { ACCEPT, decodeSvg, decodeUpload } from "./decode-upload";
 import { Header } from "./header";
 import { Panel } from "./panel";
 import { StartScreen } from "./start-screen";
+import { useKeyboardFocus } from "./keyboard";
 import { useShortcuts } from "./use-shortcuts";
 
 /** Lets an image be dropped anywhere on the page, not just inside the marked area. */
@@ -59,6 +60,7 @@ export function Studio() {
   const openSample = (sample: Sample) => void open(() => decodeSvg(sample.svg, sample.name));
   const nothingDropped = useCallback(() => notify("Only image files can be dropped here. Save the image first, then drop the file.", "error"), [notify]);
   const dragging = usePageDrop(openFile, nothingDropped);
+  useKeyboardFocus();
   useShortcuts();
 
   useEffect(() => {
@@ -105,7 +107,7 @@ export function Studio() {
         }}
       />
       {name !== null ? (
-        <main className="relative flex min-h-0 flex-1 max-[899px]:flex-col">
+        <main className="relative flex min-h-0 flex-1 sheet:flex-col">
           <Canvas onEditValues={(id) => setReveal((last) => ({ id, count: (last?.count ?? 0) + 1 }))} />
           <Panel reveal={reveal} />
           {dragging || busy === "reading" ? (

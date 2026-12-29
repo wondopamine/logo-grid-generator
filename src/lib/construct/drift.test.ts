@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { drift } from "./drift";
 import { ringWithDot } from "./fixtures";
 import { sampleLoop } from "./path";
-import type { LogoModel, TraceResult } from "./types";
+import { ARTWORK_SIZE, type LineShape, type LogoModel, type Loop, type TraceResult } from "./types";
 
 /** A perfect tracing of `model`, moved sideways by `dx`. */
 function traceOf(model: LogoModel, dx = 0, pixelSize = 0): TraceResult {
@@ -16,6 +16,40 @@ function traceOf(model: LogoModel, dx = 0, pixelSize = 0): TraceResult {
     })),
     pixelSize,
   } as unknown as TraceResult;
+}
+
+/** A rectangle, from its corner at `x`, `y`. */
+interface Bar {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Filled rectangles in one layer. One inside another is a hole. */
+function bars(list: Bar[]): LogoModel {
+  const shapes: Record<string, LineShape> = {};
+  const loops = list.map(({ x, y, width, height }, k): Loop => {
+    const line = (side: string, angle: number, offset: number) => {
+      const id = `${k}-${side}`;
+      shapes[id] = { id, kind: "line", angle, offset };
+      return id;
+    };
+    const corner = (cx: number, cy: number) => ({ kind: "corner" as const, x: cx, y: cy });
+    return {
+      id: `${k}`,
+      closed: true,
+      // A line of angle 0 runs down when travelled forwards, one of a quarter turn runs left.
+      segments: [
+        { shape: line("top", Math.PI / 2, y), dir: -1 },
+        { shape: line("right", 0, x + width), dir: 1 },
+        { shape: line("bottom", Math.PI / 2, y + height), dir: 1 },
+        { shape: line("left", 0, x), dir: -1 },
+      ],
+      joints: [corner(x + width, y), corner(x + width, y + height), corner(x, y + height), corner(x, y)],
+    };
+  });
+  return { shapes, mirrorX: null, pairs: [], layers: [{ id: "layer-0", color: "#111111", mode: "fill", strokeWidth: 0, loops }] };
 }
 
 describe("drift", () => {
@@ -34,6 +68,54 @@ describe("drift", () => {
     const partial = { ...model, layers: [{ ...layer, loops: layer.loops.slice(0, 1) }] };
     expect(drift(traceOf(model), partial)).toBeGreaterThan(20);
     expect(drift(traceOf(partial), model)).toBeGreaterThan(20);
+  });
+
+  describe("on thin parts", () => {
+    const stem = (width: number): Bar => ({ x: 500 - width / 2, y: 200, width, height: 600 });
+    const foot: Bar = { x: 300, y: 820, width: 400, height: 60 };
+
+    it.each([2, 6, 12])("measures a stem %i units wide like anything else", (width) => {
+      const model = bars([stem(width), foot]);
+      expect(drift(traceOf(model), model)).toBeLessThan(0.05);
+      expect(drift(traceOf(model, 1.5), model)).toBeCloseTo(1.5, 1);
+      expect(drift(traceOf(bars([stem(width + 3), foot])), model)).toBeCloseTo(1.5, 1);
+    });
+
+    it.each([2, 6, 12])("notices that a stem %i units wide is gone or has no width left", (width) => {
+      const upload = traceOf(bars([stem(width), foot]));
+      expect(drift(upload, bars([foot]))).toBeGreaterThan(500);
+      expect(drift(upload, bars([stem(0), foot]))).toBeGreaterThan(500);
+      // Nor may the drawing have one that the upload has not.
+      expect(drift(traceOf(bars([foot])), bars([stem(width), foot]))).toBeGreaterThan(500);
+    });
+
+    it("notices one missing from a stack of thin bars", () => {
+      const stack = [0, 1, 2].map((k): Bar => ({ x: 300, y: 400 + 7 * k, width: 400, height: 4 }));
+      expect(drift(traceOf(bars(stack)), bars(stack.slice(0, 2)))).toBeGreaterThanOrEqual(7);
+    });
+
+    it("notices a thin slot that has been filled in", () => {
+      const plate: Bar = { x: 200, y: 300, width: 600, height: 400 };
+      const slot: Bar = { x: 300, y: 498, width: 400, height: 4 };
+      const upload = traceOf(bars([plate, slot]));
+      expect(drift(upload, bars([plate, slot]))).toBeLessThan(0.05);
+      expect(drift(upload, bars([plate]))).toBeGreaterThan(150);
+      expect(drift(upload, bars([plate, { ...slot, y: 500, height: 0 }]))).toBeGreaterThan(150);
+    });
+
+    it("is the size of the logo when nothing of it is left", () => {
+      const upload = traceOf(bars([stem(4)]));
+      expect(drift(upload, bars([stem(0)]))).toBe(ARTWORK_SIZE);
+      expect(drift(upload, bars([]))).toBe(ARTWORK_SIZE);
+    });
+  });
+
+  it("does not take a part of another colour for the one that is missing", () => {
+    const [whole] = bars([{ x: 300, y: 300, width: 200, height: 200 }]).layers;
+    const model = bars([{ x: 300, y: 300, width: 200, height: 200 }]);
+    const two = { ...model, layers: [whole, { ...whole, id: "layer-1", color: "#ff0000" }] };
+    expect(drift(traceOf(two), two)).toBeLessThan(0.05);
+    expect(drift(traceOf(two), { ...two, layers: [whole, { ...two.layers[1], loops: [] }] })).toBeGreaterThan(100);
   });
 
   it("does not claim more than the upload's pixels can show", () => {

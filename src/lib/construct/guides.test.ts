@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { combineShapes } from "./combine";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { arcSpan, refreshJoints } from "./geometry";
 import { boxesOverlap, labelBox } from "./guide-labels";
@@ -303,6 +304,40 @@ describe("golden ratio", () => {
     expect(drawn[0].r).toBeCloseTo(modelBounds(ringWithDot()).width / 2, 9);
     for (let i = 1; i < drawn.length; i++) expect(drawn[i - 1].r / drawn[i].r).toBeCloseTo(PHI, 9);
   });
+
+  describe("rings on a golden scale", () => {
+    const golden = { system: "golden" as const, strength: 1, halfSteps: false, divisions: 24 };
+    const rings = (unit: number, proportions: GuideInput["proportions"] = golden) =>
+      circles(guides(ringWithDot(), { phiCircles: true }, { proportions, report: { unit, labels: {}, onScale: 0, total: 3 } })).map((c) => c.r);
+    const half = modelBounds(ringWithDot()).width / 2;
+
+    it("are steps of that scale, from the largest that fits in the logo down", () => {
+      for (const unit of [46.7, 20, 71.3, 300, 0.9]) {
+        const drawn = rings(unit);
+        expect(drawn).toHaveLength(5);
+        for (const r of drawn) {
+          const power = Math.log(r / unit) / Math.log(PHI);
+          expect(power).toBeCloseTo(Math.round(power), 9);
+        }
+        for (let i = 1; i < drawn.length; i++) expect(drawn[i - 1] / drawn[i]).toBeCloseTo(PHI, 9);
+        expect(drawn[0]).toBeLessThanOrEqual(half * 1.005);
+        expect(drawn[0] * PHI).toBeGreaterThan(half * 1.005);
+      }
+    });
+
+    it("run along a circle that spans the logo, even when it is a hair larger", () => {
+      expect(rings(half / PHI ** 3)[0]).toBeCloseTo(half, 9);
+      expect(rings((half * 1.002) / PHI ** 3)[0]).toBeCloseTo(half * 1.002, 9);
+      expect(rings((half * 1.02) / PHI ** 3)[0]).toBeCloseTo((half * 1.02) / PHI, 9);
+    });
+
+    it("divide the logo's longer side when there is no such scale", () => {
+      const plain = [0, 1, 2, 3, 4].map((k) => half / PHI ** k);
+      for (const drawn of [rings(0), rings(46.7, { ...golden, system: "grid" }), rings(0, { ...golden, system: "none" })]) {
+        drawn.forEach((r, k) => expect(r).toBeCloseTo(plain[k], 9));
+      }
+    });
+  });
 });
 
 describe("module grid", () => {
@@ -368,6 +403,98 @@ describe("labels", () => {
     const at = Object.fromEntries(texts(guides(roundedSquare(), DEFAULT_GUIDES)).map((t) => [t.shapeId, labelBox(t.x, t.y, t.text, t.anchor)]));
     expect(at.nw.x + at.nw.width / 2 - 500).toBeCloseTo(500 - (at.ne.x + at.ne.width / 2), 4);
     expect(at.nw.y).toBeCloseTo(at.ne.y, 4);
+  });
+});
+
+describe("labels from one drawing to the next", () => {
+  const EMPTY: LogoModel = { shapes: {}, layers: [], mirrorX: null, pairs: [] };
+  type Circle = GuideInput["custom"][number];
+  /** A drawing made of circles on a blank artboard. */
+  const drawn = (custom: Circle[], previous?: GuideItem[], settings: Partial<GuideSettings> = DEFAULT_GUIDES) => {
+    const model = combineShapes(EMPTY, custom.map((c) => ({ ...c, kind: "circle", op: "add" })));
+    return guides(model, settings, { custom, centre: { x: 500, y: 500 }, previous });
+  };
+  const spots = (items: GuideItem[]) =>
+    new Map(texts(items).map((t) => {
+      const box = labelBox(t.x, t.y, t.text, t.anchor);
+      return [t.shapeId!, { box, x: box.x + box.width / 2, y: box.y + box.height / 2 }];
+    }));
+  const still: Circle[] = [
+    { id: "head", cx: 500, cy: 540, r: 197.8 },
+    { id: "left", cx: 360, cy: 390, r: 46.7 },
+    { id: "right", cx: 640, cy: 390, r: 46.7 },
+  ];
+  /** Drag a fourth circle from the lower left to the upper right, past the others. */
+  const drag = (remember: boolean) => {
+    const frames: GuideItem[][] = [];
+    for (let i = 0; i <= 300; i++) {
+      const moving = { id: "moving", cx: 240 + (520 * i) / 300, cy: 760 - (460 * i) / 300, r: 75.5 };
+      frames.push(drawn([...still, moving], remember ? frames.at(-1) : undefined));
+    }
+    return frames.map(spots);
+  };
+  const jumps = (frames: ReturnType<typeof spots>[], id: string) =>
+    frames.slice(1).filter((now, i) => Math.hypot(now.get(id)!.x - frames[i].get(id)!.x, now.get(id)!.y - frames[i].get(id)!.y) > 1).length;
+
+  it("hold still while another circle is dragged past, and move once when it runs into them", () => {
+    const frames = drag(true);
+    const count = still.map((c) => jumps(frames, c.id));
+    expect(Math.max(...count)).toBeLessThanOrEqual(2);
+    // Without the drawing before to go by, they hop about.
+    const afresh = drag(false);
+    const before = still.reduce((sum, c) => sum + jumps(afresh, c.id), 0);
+    expect(count.reduce((a, b) => a + b)).toBeLessThan(before / 5);
+  });
+
+  it("never overlap or leave the artboard on the way", () => {
+    for (const frame of drag(true)) {
+      const boxes = [...frame.values()].map((s) => s.box);
+      expect(boxes).toHaveLength(4);
+      boxes.forEach((box, i) => {
+        expect(Math.min(box.x, box.y)).toBeGreaterThanOrEqual(0);
+        expect(Math.max(box.x + box.width, box.y + box.height)).toBeLessThanOrEqual(ARTBOARD);
+        for (const other of boxes.slice(i + 1)) expect(boxesOverlap(box, other)).toBe(false);
+      });
+    }
+  });
+
+  it("do not go back when what pushed them away has gone", () => {
+    const [head] = still;
+    const only = { ...DEFAULT_GUIDES, extents: false, axes: false };
+    const alone = drawn([head], undefined, only);
+    const home = spots(alone).get("head")!;
+    // Comes in from the right until its edge has crossed the label, and leaves the same way.
+    const path = [...Array(41).keys()].map((i) => 160 - 4 * Math.min(i, 40 - i));
+    let items = drawn([head, { id: "visitor", cx: home.x + path[0], cy: home.y, r: 100 }], alone, only);
+    const seen = [spots(items)];
+    for (const away of path) {
+      items = drawn([head, { id: "visitor", cx: home.x + away, cy: home.y, r: 100 }], items, only);
+      seen.push(spots(items));
+    }
+    expect(seen[0].get("head")!.x).toBeCloseTo(home.x, 6);
+    expect(jumps(seen, "head")).toBe(1);
+  });
+
+  it("go along with their own circle", () => {
+    const model = ringWithDot();
+    const dot = model.shapes.dot as CircleShape;
+    const settings = { circles: true, labels: true };
+    let items = guides(model, settings);
+    const from = spots(items).get("dot")!;
+    for (let i = 1; i <= 30; i++) items = guides(withShape(model, { ...dot, cx: dot.cx + i, cy: dot.cy - i }), settings, { previous: items });
+    const to = spots(items).get("dot")!;
+    expect(to.x - from.x).toBeCloseTo(30, 6);
+    expect(to.y - from.y).toBeCloseTo(-30, 6);
+  });
+
+  it("have settled after one drawing", () => {
+    for (const model of [ringWithDot(), roundedSquare(), lineS(), daisy(30)]) {
+      const once = guides(model, { ...ALL, maxCircles: 30 });
+      const twice = guides(model, { ...ALL, maxCircles: 30 }, { previous: once });
+      expect(twice.map((i) => i.key)).toEqual(once.map((i) => i.key));
+      const [a, b] = [spots(once), spots(twice)];
+      for (const [id, spot] of a) expect(Math.hypot(b.get(id)!.x - spot.x, b.get(id)!.y - spot.y)).toBeLessThan(1e-6);
+    }
   });
 });
 

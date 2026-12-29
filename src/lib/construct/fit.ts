@@ -34,11 +34,13 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
     return {
       tolerance,
       slack: 0.1,
+      blur: 0,
       trim: 0.7 * tolerance,
       patience: 600,
       smoothAngle: 28 * DEGREE,
       cornerAngle: 42 * DEGREE,
       grain: 2 * tolerance,
+      bite: 0,
       blunting: 1.6 * tolerance,
       tip: 7 * tolerance,
       step: clamp(length / 700, 1, 3),
@@ -46,17 +48,20 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
   }
   const scale = clamp(Math.sqrt(length / 1100), 0.35, 1);
   const pixel = trace.pixelSize ?? USUAL_PIXEL;
-  const tolerance = Math.max(3.2 * 0.12 ** d * scale, 0.14 * pixel);
+  const blur = 0.14 * pixel;
+  const tolerance = Math.max(3.2 * 0.12 ** d * scale, blur);
   // Up to the smallest rounding worth keeping, unless the pixels themselves are larger.
   const grain = Math.max(8, 2 * tolerance, Math.min(2.5 * pixel, 0.025 * length));
   return {
     tolerance,
     slack: 0.04,
+    blur,
     trim: Math.max(2, 0.45 * pixel),
     patience: 150,
     smoothAngle: 12 * DEGREE,
     cornerAngle: 15 * DEGREE,
     grain,
+    bite: clamp(2 * pixel, 2.4, 6),
     blunting: 0.36 * grain,
     tip: Math.max(16, 1.6 * pixel),
     step: clamp(length / 1800, 0.6, 1.5),
@@ -65,9 +70,10 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
 
 function tidinessFor(trace: TraceResult, detail: number): Tidiness {
   const { tolerance } = limitsFor(trace, detail, Infinity);
+  const pixel = trace.pixelSize ?? 0;
   return trace.rough
-    ? { radius: 0.12, centre: 1.2 * tolerance, turn: 8 * DEGREE, sway: 0 }
-    : { radius: 0.012 + 0.002 * (trace.pixelSize ?? 0), centre: 1.5 * tolerance, turn: DEGREE, sway: tolerance };
+    ? { radius: 0.12, centre: 1.2 * tolerance, turn: 8 * DEGREE, sway: 0, slip: 0 }
+    : { radius: 0.012 + 0.002 * pixel, centre: 1.5 * tolerance, turn: DEGREE, sway: tolerance, slip: Math.max(0.4, 0.2 * pixel) };
 }
 
 /** The path that is this one's reflection, if it is not its own. */

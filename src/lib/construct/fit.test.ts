@@ -292,6 +292,89 @@ describe("fitTrace on other shapes", () => {
   });
 });
 
+describe("fitTrace on thin parts", () => {
+  const joints = (model: LogoModel) => model.layers.flatMap((l) => l.loops.flatMap((loop) => loop.joints));
+  /** Every corner that was drawn is a corner of the model, and there are no others. */
+  function expectCorners(model: LogoModel, corners: Pt[], within: number) {
+    const found = joints(model);
+    expect(found).toHaveLength(corners.length);
+    for (const p of corners) expect(Math.min(...found.map((q) => dist(p, q)))).toBeLessThan(within);
+  }
+  const box = (x: number, y: number, width: number, height: number): Pt[] => [
+    { x, y },
+    { x: x + width, y },
+    { x: x + width, y: y + height },
+    { x, y: y + height },
+  ];
+  const turned = (points: Pt[], angle: number): Pt[] =>
+    points.map(({ x, y }) => ({
+      x: 500 + (x - 500) * Math.cos(angle) - (y - 500) * Math.sin(angle),
+      y: 500 + (x - 500) * Math.sin(angle) + (y - 500) * Math.cos(angle),
+    }));
+
+  it.each([2, 3, 4, 5, 6, 8, 12, 20])("keeps both square ends of bars %i units wide", (width) => {
+    for (const shift of [0, 0.13, 0.3]) {
+      const bars = [box(200, 300, 600, width), box(300, 400, width, 300), turned(box(500, 420, width, 260), 0.6)];
+      const { model } = fit(bars.map((bar) => evenly(polygon(bar), shift)));
+      expect(circles(model)).toHaveLength(0);
+      expectCorners(model, bars.flat(), 1.2);
+    }
+  });
+
+  it.each([3, 8])("keeps the arms and stem of a T that are %i units thin, on its mirror axis too", (width) => {
+    const half = width / 2;
+    const corners: Pt[] = [
+      { x: 350, y: 300 },
+      { x: 650, y: 300 },
+      { x: 650, y: 300 + width },
+      { x: 500 + half, y: 300 + width },
+      { x: 500 + half, y: 700 },
+      { x: 500 - half, y: 700 },
+      { x: 500 - half, y: 300 + width },
+      { x: 350, y: 300 + width },
+    ];
+    for (const mirrorX of [undefined, 500]) {
+      const { model } = fit([evenly(polygon(corners), 0.21)], { mirrorX });
+      expect(circles(model)).toHaveLength(0);
+      expectCorners(model, corners, 1.2);
+    }
+  });
+
+  it("keeps both edges of a thin ring, and of a thin slot", () => {
+    for (const width of [2, 4, 8]) {
+      const ring = [300, 300 - width].map((r) => evenly({ points: arc(500, 500, r, 0, 2 * Math.PI), closed: true }));
+      expectRadii(fit(ring).model, [300, 300 - width], 0.002);
+      const slot = box(300, 500, 400, width);
+      expectCorners(fit([polygon(box(200, 300, 600, 400)), polygon(slot)].map((q) => evenly(q))).model, [...box(200, 300, 600, 400), ...slot], 1.2);
+    }
+  });
+
+  it("leaves a flat apex flat, and completes one the pixels have blunted", () => {
+    const flat: Pt[] = [
+      { x: 495, y: 200 },
+      { x: 505, y: 200 },
+      { x: 640, y: 700 },
+      { x: 360, y: 700 },
+    ];
+    expectCorners(fit([evenly(polygon(flat), 0.4)]).model, flat, 1.2);
+
+    // A star whose tips stop two units wide.
+    const star = Array.from({ length: 8 }, (_, i) => {
+      const r = i % 2 === 0 ? 300 : 90;
+      return { x: 500 + r * Math.cos((i * Math.PI) / 4), y: 500 + r * Math.sin((i * Math.PI) / 4) };
+    });
+    const blunted = star.flatMap((p, i) =>
+      i % 2 === 1
+        ? [p]
+        : [star[(i + 7) % 8], star[i + 1]].map((q) => {
+            const t = 3 / dist(p, q);
+            return { x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t };
+          }),
+    );
+    expectCorners(fit([evenly(polygon(blunted))]).model, star, 1.5);
+  });
+});
+
 describe("fitTrace on hand drawings", () => {
   it("still finds the three circles of a ring drawn with a wobble", () => {
     for (const seed of [1, 2, 3, 4]) {

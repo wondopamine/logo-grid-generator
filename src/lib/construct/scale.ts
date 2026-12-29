@@ -35,6 +35,10 @@ export function snapRadius(r: number, options: ProportionOptions, unit: number):
   return unit * PHI ** (Math.round(goldenPower(r, unit) / step) * step);
 }
 
+/** The radius worth stopping at near `r`: a golden step, or a whole or half number of modules. */
+export const nearestStep = (r: number, options: ProportionOptions, unit: number): number =>
+  (options.system === "grid" && unit > 0 ? halfModules(r, unit) : null) ?? snapRadius(r, options, unit);
+
 /** phi^power in the notation designers know: 1, √φ, φ, φ√φ, φ², ... `power` is a multiple of a half. */
 function goldenLabel(power: number): string {
   const whole = Math.floor(power);
@@ -45,16 +49,17 @@ function goldenLabel(power: number): string {
   return `φ${whole === 1 ? "" : superscript(whole)}${root}`;
 }
 
-/** How `r` reads on the scale, or null when it is not on it. */
-export function radiusLabel(r: number, options: ProportionOptions, unit: number): string | null {
+/** What the readouts can show. A shape drawn by hand is on the scale only when they agree with it. */
+export const EXACT = 0.05;
+
+/** How `r` reads on the scale, or null when it is not on it. `exact` leaves no room for the small remainder of a traced outline. */
+export function radiusLabel(r: number, options: ProportionOptions, unit: number, exact = false): string | null {
   if (options.system === "none") return `R ${Math.round(r)}`;
   if (!(unit > 0)) return null;
-  if (options.system === "golden") {
-    const target = snapRadius(r, options, unit);
-    return Math.abs(r / target - 1) > ON_SCALE ? null : goldenLabel(Math.round(goldenPower(target, unit) * 2) / 2);
-  }
-  const target = halfModules(r, unit) ?? snapRadius(r, options, unit);
-  if (Math.abs(r - target) > ON_MODULE * unit) return null;
+  const target = nearestStep(r, options, unit);
+  const slack = options.system === "golden" ? ON_SCALE * target : ON_MODULE * unit;
+  if (Math.abs(r - target) > (exact ? Math.min(EXACT, slack) : slack)) return null;
+  if (options.system === "golden") return goldenLabel(Math.round(goldenPower(target, unit) * 2) / 2);
   const halves = Math.round((2 * target) / unit);
   const whole = Math.floor(halves / 2);
   return `${whole || ""}${halves % 2 ? "½" : ""}u`;

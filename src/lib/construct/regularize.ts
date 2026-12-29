@@ -13,8 +13,10 @@ export interface Tidiness {
   centre: number;
   /** Radians a line may be turned to become level or upright. Half of it for diagonals. */
   turn: number;
-  /** Turning a line may always move its ends this far: short lines say little about their direction. */
+  /** Turning a line a little more than that may move its ends this far: short lines say little about their direction. */
   sway: number;
+  /** Turning a line by any amount may move its ends this far, which is less than the trace can tell. */
+  slip: number;
 }
 
 type Change = (draft: Draft) => Draft;
@@ -61,6 +63,8 @@ interface Use {
   tolerance: number;
   /** Ids this shape hands over to directly; those must stay distinct. */
   beside: Set<string>;
+  /** The points again, per edge, and the layer it is painted in. */
+  stretches: { layer: number; points: Pt[] }[];
 }
 
 function uses(draft: Draft): Map<string, Use> {
@@ -69,10 +73,12 @@ function uses(draft: Draft): Map<string, Use> {
     const n = strand.edges.length;
     strand.edges.forEach((edge, i) => {
       const length = edgeLength(strand, edge);
-      const use = out.get(edge.shape) ?? { id: edge.shape, points: [], length: 0, tolerance: Infinity, beside: new Set<string>() };
+      const use = out.get(edge.shape) ?? { id: edge.shape, points: [], length: 0, tolerance: Infinity, beside: new Set<string>(), stretches: [] };
       use.length += length;
       // Even spacing across all edges, so that longer ones weigh more.
-      use.points.push(...edgePoints(strand, i, Math.max(6, Math.min(120, Math.round(length / 4)))));
+      const points = edgePoints(strand, i, Math.max(6, Math.min(120, Math.round(length / 4))));
+      use.points.push(...points);
+      use.stretches.push({ layer: strand.layer, points });
       use.tolerance = Math.min(use.tolerance, strand.tolerance);
       for (const k of [i - 1, i + 1]) {
         const other = strand.edges[(k + n) % n];
@@ -88,6 +94,30 @@ const twinOf = (draft: Draft, id: string): string | undefined => {
   const pair = draft.pairs.find((p) => p.includes(id));
   return pair && (pair[0] === id ? pair[1] : pair[0]);
 };
+
+/** Stretch of a shape that points cover, as the middle and half its length (radians on a circle). */
+function covered(shape: Shape, points: Pt[]): { middle: number; half: number } {
+  if (shape.kind === "circle") {
+    const angle = (p: Pt) => Math.atan2(p.y - shape.cy, p.x - shape.cx);
+    const middle = angle(points[points.length >> 1]);
+    return { middle, half: Math.max(...points.map((p) => Math.abs(signedAngle(angle(p) - middle)))) };
+  }
+  const along = points.map((p) => p.y * Math.cos(shape.angle) - p.x * Math.sin(shape.angle));
+  const [lo, hi] = [Math.min(...along), Math.max(...along)];
+  return { middle: (lo + hi) / 2, half: (hi - lo) / 2 };
+}
+
+/** Whether both run along the same stretch of `shape`. There they are the two edges of a thin stroke or gap, which would close if they became one. */
+function facing(shape: Shape, a: Use, b: Use): boolean {
+  return a.stretches.some((s) =>
+    b.stretches.some((t) => {
+      if (s.layer !== t.layer) return false;
+      const [p, q] = [covered(shape, s.points), covered(shape, t.points)];
+      const apart = shape.kind === "circle" ? Math.abs(signedAngle(p.middle - q.middle)) : Math.abs(p.middle - q.middle);
+      return p.half + q.half - apart > 0.2 * Math.min(p.half, q.half);
+    }),
+  );
+}
 
 /** One circle or line through the points of both, if there is one within tolerance. */
 function common(a: Shape, b: Shape, ua: Use, ub: Use): { shape: Shape; error: number } | null {
@@ -109,7 +139,7 @@ function common(a: Shape, b: Shape, ua: Use, ub: Use): { shape: Shape; error: nu
   const tolerance = Math.min(ua.tolerance, ub.tolerance);
   let error = 0;
   for (const p of [...ua.points, ...ub.points]) error = Math.max(error, distanceToShape(shape, p));
-  return error <= tolerance ? { shape, error: error / tolerance } : null;
+  return error <= tolerance && !facing(shape, ua, ub) ? { shape, error: error / tolerance } : null;
 }
 
 /** Let `keep` stand in for `drop` everywhere, and likewise for their reflections. */
@@ -199,14 +229,15 @@ export function regularize(state: Settled, tidy: Tidiness): Settled {
   // Twins agree by construction; relating them again would only add work.
   const twins = (a: Shape, b: Shape) => twinOf(state.draft, a.id) === b.id;
 
-  const lengths = new Map([...uses(state.draft)].map(([id, use]) => [id, use.length]));
+  const used = uses(state.draft);
   const level = Object.values(state.draft.shapes)
     .filter((s): s is LineShape => s.kind === "line")
     .flatMap((line): Change[] => {
       const eighth = Math.PI / 4;
       const steps = Math.round(line.angle / eighth);
       const goal = steps * eighth;
-      const loose = Math.min(3 * tidy.turn, (2 * tidy.sway) / (lengths.get(line.id) ?? Infinity));
+      const length = used.get(line.id)?.length ?? Infinity;
+      const loose = Math.max(Math.min(3 * tidy.turn, (2 * tidy.sway) / length), (2 * tidy.slip) / length);
       const allowed = Math.max(tidy.turn, loose) / (steps % 2 === 0 ? 1 : 2);
       const twin = twinOf(state.draft, line.id);
       if (Math.abs(line.angle - goal) > allowed || (twin !== undefined && twin < line.id)) return [];
@@ -241,9 +272,11 @@ export function regularize(state: Settled, tidy: Tidiness): Settled {
   });
   state = accept(state, concentric);
 
+  // Two circles in the same place are the edges of a thin ring.
+  const nested = (a: CircleShape, b: CircleShape) => Math.hypot(a.cx - b.cx, a.cy - b.cy) < 0.12 * b.r && facing(b, used.get(a.id)!, used.get(b.id)!);
   state = accept(
     state,
-    links(circles(), (c) => c.r, (a, b, gap) => gap <= tidy.radius * b.r && !twins(a, b), (a, b) => relate({ type: "equal-radius", a: a.id, b: b.id })),
+    links(circles(), (c) => c.r, (a, b, gap) => gap <= tidy.radius * b.r && !twins(a, b) && !nested(a, b), (a, b) => relate({ type: "equal-radius", a: a.id, b: b.id })),
   );
 
   for (const axis of ["cx", "cy"] as const) {

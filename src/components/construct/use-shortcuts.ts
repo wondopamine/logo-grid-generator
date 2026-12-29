@@ -4,6 +4,8 @@ import { useEffect } from "react";
 
 import { findAdded, findCircle, useStudio, type Tool } from "@/lib/construct/store";
 
+import { moveLostFocus } from "./keyboard";
+
 const ARROWS: Record<string, [number, number]> = {
   ArrowLeft: [-1, 0],
   ArrowRight: [1, 0],
@@ -28,13 +30,28 @@ function nudge(id: string, [dx, dy]: [number, number], step: number) {
   if (Math.abs(along) > 0.35) setShape(id, { offset: line.offset + Math.sign(along) * step }, "Move line");
 }
 
+/** Deletes a shape and keeps the keyboard at its place in the list. */
+export function deleteShape(id: string) {
+  const { drawing, removeShape } = useStudio.getState();
+  const custom = drawing?.custom ?? [];
+  const at = custom.findIndex((c) => c.id === id);
+  const near = custom[at + 1] ?? custom[at - 1];
+  removeShape(id);
+  if (at >= 0) moveLostFocus(...(near ? [`#shape-${near.id} button`] : []), '[role="application"]');
+}
+
+/** What a slider or a row of choices does with the keyboard itself. */
+const VALUE_KEYS = new Set([...Object.keys(ARROWS), "Home", "End", "PageUp", "PageDown", " "]);
+
 export function useShortcuts() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const { drawing, selection, tool, undo, redo, select, setTool, stepRadius, removeShape, duplicate } = useStudio.getState();
+      const { drawing, selection, tool, undo, redo, select, setTool, stepRadius, duplicate } = useStudio.getState();
       const target = event.target as HTMLElement;
-      const typing = target.closest?.('input:not([type="range"], [type="radio"], [type="color"]), textarea, select, [contenteditable]');
-      if (!drawing || typing) return;
+      const field = target.closest?.<HTMLElement>('input:not([type="range"], [type="radio"], [type="color"], [type="checkbox"]), textarea, select, [contenteditable]');
+      // A number that has been applied is part of the drawing, so undo is about the drawing again.
+      const applied = field?.dataset.applied !== undefined && (event.ctrlKey || event.metaKey) && ["z", "y"].includes(event.key.toLowerCase());
+      if (!drawing || (field && !applied)) return;
 
       if (event.ctrlKey || event.metaKey) {
         const key = event.key.toLowerCase();
@@ -45,8 +62,8 @@ export function useShortcuts() {
         event.preventDefault();
         return;
       }
-      // Sliders, menus and switches use these keys themselves.
-      if (event.defaultPrevented || event.altKey || target.closest?.('input, [role="menu"]')) return;
+      if (event.defaultPrevented || event.altKey || target.closest?.('[role="menu"]')) return;
+      if (target instanceof HTMLInputElement && VALUE_KEYS.has(event.key)) return;
       if (event.key === "Escape") {
         if (tool !== "select") setTool("select");
         else select(null);
@@ -61,7 +78,7 @@ export function useShortcuts() {
       if (!selection) return;
       if (ARROWS[event.key]) nudge(selection, ARROWS[event.key], event.shiftKey ? 10 : 1);
       else if (event.key === "[" || event.key === "]") stepRadius(selection, event.key === "]" ? 1 : -1);
-      else if (event.key === "Delete" || event.key === "Backspace") removeShape(selection);
+      else if (event.key === "Delete" || event.key === "Backspace") deleteShape(selection);
       else return;
       event.preventDefault();
     };

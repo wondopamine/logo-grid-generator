@@ -10,11 +10,13 @@ import { drift } from "@/lib/construct/drift";
 import { isEdited, type PipelineRun } from "@/lib/construct/pipeline";
 import { sceneOf } from "@/lib/construct/scene";
 import { isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
-import { contrast, isThemeInk, themeOf, THEMES } from "@/lib/construct/themes";
-import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type SourceKind } from "@/lib/construct/types";
+import { distinctCircles } from "@/lib/construct/proportions";
+import { themeOf, THEMES } from "@/lib/construct/themes";
+import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type LogoModel, type SourceKind } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
 import { ColorInput, Note, NumberInput, OpSwitch, Segmented, SliderField, SwitchField } from "./controls";
+import { deleteShape } from "./use-shortcuts";
 
 const KINDS = [
   { value: "solid", label: "Solid" },
@@ -31,6 +33,8 @@ const KIND_NOTES: Record<SourceKind, string> = {
 /** Tenths of a percent of the logo's size. Beyond this the eye sees that the drawing is off. */
 const POOR_FIT = 30;
 
+/** One decimal, and none when it would be a zero. */
+const tenths = (v: number) => String(Number(v.toFixed(1)));
 const percent = (v: number) => `${Math.round(v * 100)}%`;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -97,42 +101,58 @@ const UploadMatch = memo(function UploadMatch({ run, shapes }: { run: PipelineRu
   const { trace, model, options } = run;
   // Rounded up, so that the claim holds.
   const tenths = Math.max(1, Math.ceil((drift(trace, model) / ARTWORK_SIZE) * 1000));
+  // The most there is: an edge of the upload has nothing left to go with it.
+  const missing = tenths >= 1000;
   const share = `${(tenths / 10).toFixed(1)}% of the logo's size`;
   const outline = shapes ? "Without your shapes, the outline" : "The outline";
   if (options.proportions.system !== "none") {
     const golden = options.proportions.system === "golden";
+    if (missing) return <>Part of your upload is no longer in the outline.</>;
     return golden && run.report.total === 0 ? null : <>{`${outline} moved by up to ${share}.`}</>;
   }
-  if (isEdited(run)) return <>{`Your edits moved the outline by up to ${share}.`}</>;
+  if (isEdited(run)) return missing ? <>Part of your upload is no longer in the outline.</> : <>{`Your edits moved the outline by up to ${share}.`}</>;
+  if (missing) return <>Part of your upload is missing from the outline. Raise Detail, or use a larger image.</>;
   if (tenths > POOR_FIT) return <>{`In places the outline misses your upload by ${share}. Try another Detail setting or a larger image.`}</>;
   return <>{`${outline} follows your upload to within ${share}.`}</>;
 });
 
+/** Straight stretches of outline. One line can draw several, as the sides of a cross do. */
+const straightEdges = ({ layers, shapes }: LogoModel) =>
+  layers.flatMap((layer) => layer.loops.flatMap((loop) => loop.segments)).filter((s) => shapes[s.shape].kind === "line").length;
+
+/** What the system does to the next shape, for a drawing that has none yet. */
+function ruleFor(golden: boolean, snapping: boolean): string {
+  if (!snapping) return `Snap is off, so what you draw can have any size${golden ? "" : " and place"}.`;
+  return golden
+    ? "Circles you draw take a golden size, or stop where they touch something. Hold Alt for any size."
+    : "What you draw goes to the grid, or stops where it touches something. Hold Alt to place it freely.";
+}
+
 /** The state of the drawing in numbers that are measured: the proportions of the finished logo, and its distance from the upload. */
 function ProportionReadout({ drawing }: { drawing: Drawing }) {
   const { run, custom } = drawing;
-  const { report, model } = sceneOf(drawing);
-  const { system } = run.options.proportions;
+  const { report, skeleton: model } = sceneOf(drawing);
+  const snapping = useStudio((s) => s.snapping);
+  const { system, halfSteps } = run.options.proportions;
   const blank = isBlank(drawing);
   const empty = model.layers.every((layer) => layer.loops.length === 0);
   const match = blank ? null : <UploadMatch run={run} shapes={custom.some((c) => c.op !== "guide")} />;
   if (system === "none") {
-    const lines = Object.values(model.shapes).length - report.total;
     return (
       <Note>
-        {empty ? "Nothing drawn yet." : `Built from ${partsList(report.total, lines)}.`} {match}
+        {empty ? "Nothing drawn yet." : `Built from ${partsList(report.total, straightEdges(model))}.`} {match}
       </Note>
     );
   }
   const golden = system === "golden";
   const unit = report.unit.toFixed(1);
-  const scale = golden ? `Step 1 is a radius of ${unit}. Each next step is × 1.618.` : `One module is ${unit}.`;
-  const without = golden
-    ? blank
-      ? "Circles you draw stop at the golden steps."
-      : "No circles here, so the golden ratio changes nothing."
-    : blank
-      ? "What you draw stops at the grid."
+  const scale = golden ? `Step 1 is a radius of ${unit}. Each next step is × ${halfSteps ? "1.272, the root of 1.618" : "1.618"}.` : `One module is ${unit}.`;
+  const without = blank
+    ? empty
+      ? ruleFor(golden, snapping)
+      : "No circles yet."
+    : golden
+      ? "No circles here, so the golden ratio changes nothing."
       : "No circles here. Only level and upright edges can follow the grid.";
   const result = `${report.onScale} of ${plural(report.total, "circle")} on ${golden ? "the golden scale" : "the grid"}.`;
   return (
@@ -229,7 +249,8 @@ function ConstructionSection({ drawing }: { drawing: Drawing }) {
   const { guides, custom } = drawing;
   // Circles the user added are always drawn, so the limit is about the others.
   const own = new Set(custom.map((c) => c.id));
-  const total = Math.max(2, Object.values(sceneOf(drawing).model.shapes).filter((s) => s.kind === "circle" && !own.has(s.id)).length);
+  const others = Object.values(sceneOf(drawing).skeleton.shapes).filter((s) => s.kind === "circle" && !own.has(s.id));
+  const total = Math.max(2, distinctCircles(others as CircleShape[]).length);
   const shown = Math.min(guides.maxCircles, total);
   return (
     <div className="space-y-4">
@@ -265,8 +286,6 @@ function LookSection({ drawing }: { drawing: Drawing }) {
   const endGesture = useStudio((s) => s.endGesture);
   const { style } = drawing;
   const theme = themeOf(style);
-  // Near the theme's ink but not equal to it: this one is the user's choice and is exported.
-  const ownInk = contrast(theme.background, "#ffffff") < 4 ? "#111111" : "#fafafa";
   const blank = isBlank(drawing);
   return (
     <div className="space-y-4">
@@ -311,19 +330,19 @@ function LookSection({ drawing }: { drawing: Drawing }) {
           <div className={blank ? "hidden" : "flex-1"}>
             <Segmented
               label="Logo colour"
-              value={style.logoColor ? "custom" : "upload"}
+              value={style.logoColor && !style.standIn ? "custom" : "upload"}
               options={[
                 { value: "upload", label: "From upload" },
                 { value: "custom", label: "One colour" },
               ]}
-              onChange={(value) => setStyle({ logoColor: value === "upload" ? null : ownInk })}
+              onChange={(value) => setStyle({ logoColor: value === "upload" ? null : theme.ink })}
             />
           </div>
-          {style.logoColor || blank ? (
+          {(style.logoColor && !style.standIn) || blank ? (
             <ColorInput label="Logo colour" value={style.logoColor ?? logoColors(sceneOf(drawing).model)[0]} onChange={(logoColor) => setStyle({ logoColor }, true)} onCommit={endGesture} />
           ) : null}
         </div>
-        {isThemeInk(style.logoColor) ? <Note>{`Shown in this colour so it stands out here. Logo exports ${blank ? "are black" : "keep the colours of your upload"}.`}</Note> : null}
+        {style.standIn ? <Note>{`Shown in another colour so it stands out here. Logo exports ${blank ? "are black" : "keep the colours of your upload"}.`}</Note> : null}
       </div>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] text-[var(--slate-12)]">Grid colour</span>
@@ -433,7 +452,6 @@ const ICON_BUTTON = "max-[899px]:size-10";
 
 function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
   const setOp = useStudio((s) => s.setOp);
-  const removeShape = useStudio((s) => s.removeShape);
   const duplicate = useStudio((s) => s.duplicate);
   const reorder = useStudio((s) => s.reorder);
   const place = drawing.custom.findIndex((c) => c.id === shape.id);
@@ -442,7 +460,7 @@ function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }
     { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => duplicate(shape.id, true) },
     { name: "Apply earlier", icon: <ArrowUp />, run: () => reorder(shape.id, -1), off: place === 0 },
     { name: "Apply later", icon: <ArrowDown />, run: () => reorder(shape.id, 1), off: place === drawing.custom.length - 1 },
-    { name: "Delete", icon: <Trash2 />, run: () => removeShape(shape.id) },
+    { name: "Delete", icon: <Trash2 />, run: () => deleteShape(shape.id) },
   ];
   return (
     <div className="space-y-1.5 px-2 pb-2.5">
@@ -453,7 +471,7 @@ function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }
       </div>
       <div className="flex justify-between gap-1.5">
         {actions.map(({ name, icon, run, off }) => (
-          <Button key={name} variant="ghost" size="icon" className={ICON_BUTTON} aria-label={name} title={name} disabled={off} onClick={run}>
+          <Button key={name} variant="ghost" size="icon" className={cn(ICON_BUTTON, "data-disabled:opacity-50 data-disabled:hover:bg-transparent")} aria-label={name} title={name} disabled={off} focusableWhenDisabled onClick={run}>
             {icon}
           </Button>
         ))}
@@ -469,6 +487,7 @@ function ShapeRow({
   id,
   icon,
   name,
+  spoken,
   measure,
   drawing,
   children,
@@ -476,6 +495,8 @@ function ShapeRow({
   id: string;
   icon: React.ReactNode;
   name: React.ReactNode;
+  /** The same in words, with what the icon shows. */
+  spoken: string;
   measure: string;
   drawing: Drawing;
   children: React.ReactNode;
@@ -498,6 +519,7 @@ function ShapeRow({
         <button
           type="button"
           aria-expanded={active}
+          aria-label={`${spoken}, ${measure}`}
           onClick={() => {
             setTool("select");
             select(active ? null : id);
@@ -514,7 +536,7 @@ function ShapeRow({
           variant="ghost"
           size="icon"
           className={cn("mr-0.5 text-[var(--slate-11)]", ICON_BUTTON)}
-          aria-label={`${hidden ? "Show" : "Hide"} the guide of this shape, ${measure}`}
+          aria-label={`Guide of ${spoken}, ${measure}`}
           title={hidden ? "Show guide" : "Hide guide"}
           aria-pressed={!hidden}
           onClick={() => toggleHidden(id)}
@@ -532,7 +554,7 @@ const Heading = ({ children }: { children: React.ReactNode }) => <h3 className="
 function ShapesSection({ drawing }: { drawing: Drawing }) {
   const selection = useStudio((s) => s.selection);
   const resetEdits = useStudio((s) => s.resetEdits);
-  const { labels, model, scaled } = sceneOf(drawing);
+  const { labels, skeleton: model, scaled } = sceneOf(drawing);
   const { custom, run } = drawing;
   const blank = isBlank(drawing);
   const circles = Object.values(run.model.shapes)
@@ -568,7 +590,8 @@ function ShapesSection({ drawing }: { drawing: Drawing }) {
                     {scaled && labels[shape.id] ? <span className="ml-2 text-[var(--lime-11)]">{labels[shape.id]}</span> : null}
                   </>
                 }
-                measure={shape.kind === "circle" ? `R ${shape.r.toFixed(1)}` : `${shape.width.toFixed(0)} × ${shape.height.toFixed(0)}`}
+                spoken={[shape.kind === "circle" ? "Circle" : "Rectangle", OP_NAMES[shape.op], scaled && labels[shape.id]].filter(Boolean).join(", ")}
+                measure={shape.kind === "circle" ? `R ${shape.r.toFixed(1)}` : `${tenths(shape.width)} × ${tenths(shape.height)}`}
               >
                 <AddedValues shape={shape} drawing={drawing} />
               </ShapeRow>
@@ -602,6 +625,7 @@ function ShapesSection({ drawing }: { drawing: Drawing }) {
                 drawing={drawing}
                 icon={<circle cx={10} cy={10} r={Math.max(2, 8 * Math.sqrt(circle.r / circles[0].r))} />}
                 name={scaleName(circle.id) ?? "Circle"}
+                spoken={["Circle", scaleName(circle.id)].filter(Boolean).join(", ")}
                 measure={`R ${circle.r.toFixed(1)}`}
               >
                 <ShapeValues shape={circle} drawing={drawing} />
@@ -663,9 +687,9 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
   return (
     <aside
       aria-label="Settings"
-      className="flex min-h-0 shrink-0 flex-col border-[var(--slate-6)] bg-[var(--slate-2)] max-[899px]:rounded-t-2xl max-[899px]:border-t min-[900px]:w-80 min-[900px]:border-l"
+      className="flex min-h-0 shrink-0 flex-col border-[var(--slate-6)] bg-[var(--slate-2)] sheet:rounded-t-2xl sheet:border-t beside:w-80 beside:border-l"
     >
-      <div className="flex shrink-0 gap-1 overflow-x-auto px-2 py-1.5 [scrollbar-width:none] min-[900px]:hidden">
+      <div className="flex shrink-0 gap-1 overflow-x-auto px-2 py-1.5 [scrollbar-width:none] beside:hidden">
         {sections.map(({ id, title }) => (
           <button
             key={id}
@@ -678,10 +702,10 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
           </button>
         ))}
       </div>
-      <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", tab ? "max-[899px]:h-[38dvh] max-[899px]:flex-none" : "max-[899px]:hidden")}>
+      <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", tab ? "sheet:h-[38dvh] sheet:flex-none" : "sheet:hidden")}>
         {sections.map(({ id, title, Body }) => (
-          <section key={id} className={cn("border-[var(--slate-5)] not-last:min-[900px]:border-b", tab !== id && "max-[899px]:hidden")}>
-            <h2 className="max-[899px]:hidden">
+          <section key={id} className={cn("border-[var(--slate-5)] not-last:beside:border-b", tab !== id && "sheet:hidden")}>
+            <h2 className="sheet:hidden">
               <button
                 type="button"
                 aria-expanded={open.has(id)}
@@ -692,7 +716,7 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
                 <ChevronDown className={cn("size-4 text-[var(--slate-11)] transition-transform motion-reduce:transition-none", !open.has(id) && "-rotate-90")} />
               </button>
             </h2>
-            <div className={cn("px-4 pt-1 pb-5 max-[899px]:pt-3", !open.has(id) && "min-[900px]:hidden")}>
+            <div className={cn("px-4 pt-1 pb-5 sheet:pt-3", !open.has(id) && "beside:hidden")}>
               <Body drawing={drawing} />
             </div>
           </section>

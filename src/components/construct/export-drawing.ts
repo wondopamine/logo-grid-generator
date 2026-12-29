@@ -1,7 +1,7 @@
 import { buildLogoSvg } from "@/lib/construct/export-svg";
+import { layerColor } from "@/lib/construct/guide-style";
 import { sceneOf } from "@/lib/construct/scene";
 import type { Drawing } from "@/lib/construct/store";
-import { isThemeInk } from "@/lib/construct/themes";
 import { TraceError } from "@/lib/construct/types";
 
 export type ExportKind = "logo-svg" | "both-svg" | "grid-svg" | "both-png" | "logo-png";
@@ -16,11 +16,13 @@ export function exportSvg(drawing: Drawing, content: "logo" | "both" | "grid"): 
     throw new TraceError("There is no logo to export yet. Draw a shape that adds to it first.");
   }
   if (content === "both") return buildLogoSvg({ model, guides, style, content, crop: "artboard" });
+  // A colour that only served to stand out on the theme has no place in the finished logo. Any other one is
+  // written out as seen, since the tints of several layers depend on the background that is left out here.
+  const layers = style.standIn ? model.layers : model.layers.map((layer, i) => ({ ...layer, color: layerColor(layer, style, i) }));
   return buildLogoSvg({
-    model,
+    model: { ...model, layers },
     guides,
-    // A colour that only served to stand out on the theme has no place in the finished logo.
-    style: { ...style, background: null, logoColor: isThemeInk(style.logoColor) ? null : style.logoColor },
+    style: { ...style, background: null, logoColor: null },
     content,
     crop: content === "logo" ? "artwork" : "artboard",
   });

@@ -64,9 +64,6 @@ export const themeOf = (style: PresentationStyle): Theme =>
   THEMES.find((theme) => theme.background === style.background) ??
   (contrast(style.background ?? "#ffffff", "#ffffff") < 4 ? THEMES[0] : THEMES[1]);
 
-/** True for a logo colour that a theme put in, rather than the user. */
-export const isThemeInk = (color: string | null): boolean => THEMES.some((theme) => theme.ink === color);
-
 /** The first of `options` that shows on every one of `grounds`, or else the one that shows best. */
 function distinct(options: string[], grounds: string[]): string {
   const worst = (color: string) => Math.min(...grounds.map((ground) => difference(color, ground)));
@@ -81,13 +78,14 @@ export const accentOf = (style: PresentationStyle): string => {
 
 /** `colors` are the logo's own colours. A colour the user picked is kept. */
 export function applyTheme(style: PresentationStyle, theme: Theme, colors: string[]): PresentationStyle {
-  const chosen = isThemeInk(style.logoColor) ? null : style.logoColor;
+  const chosen = style.standIn ? null : style.logoColor;
   const readable = colors.every((c) => contrast(c, theme.background) >= READABLE);
   const logoColor = chosen ?? (readable ? null : theme.ink);
   return {
     ...style,
     background: theme.background,
     logoColor,
+    standIn: chosen === null && logoColor !== null,
     gridColor: distinct(theme.grid, [theme.background, ...(style.look !== "solid" ? [] : logoColor ? [logoColor] : colors)]),
   };
 }

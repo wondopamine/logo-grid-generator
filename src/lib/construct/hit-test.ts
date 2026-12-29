@@ -2,7 +2,7 @@
 import { arcSpan, dist, distanceToShape, nearestOnShape, segmentEnds } from "./geometry";
 import { toLocal } from "./added";
 import type { AddedRect } from "./combine";
-import { loopPath } from "./path";
+import { loopPath, shapeLengths } from "./path";
 import type { CircleShape, GuideItem, LogoModel, Pt } from "./types";
 
 export type HitPart = "center" | "rim" | "line";
@@ -79,11 +79,37 @@ export function shapeOutline(model: LogoModel, id: string): string {
     .join("");
 }
 
+/** Share of a circle the logo's outline must follow before the circle reads as a shape of its own. */
+const WHOLE_SHARE = 0.5;
+const wholes = new WeakMap<LogoModel, CircleShape[]>();
+
+/** The circles one sees as circles in the logo, the smallest first. The others only lend it a curve. */
+export function wholeCircles(model: LogoModel): CircleShape[] {
+  const known = wholes.get(model);
+  if (known) return known;
+  const drawn = shapeLengths(model);
+  const found = Object.values(model.shapes)
+    .filter((s): s is CircleShape => s.kind === "circle" && (drawn[s.id] ?? 0) >= WHOLE_SHARE * 2 * Math.PI * s.r)
+    .sort((a, b) => a.r - b.r);
+  wholes.set(model, found);
+  return found;
+}
+
 /** Which side or corner of a rectangle is held: -1 left or top, 1 right or bottom, 0 neither. */
 export interface Grip {
   x: -1 | 0 | 1;
   y: -1 | 0 | 1;
 }
+
+/** Share of a shape, from its edge to its middle, that belongs to the edge. The rest moves it. */
+const RIM_SHARE = 0.35;
+
+/** How far from its middle a shape can be picked up by it. */
+export const innerReach = (shape: { r: number } | { width: number; height: number }) =>
+  "r" in shape ? shape.r : Math.min(shape.width, shape.height) / 2;
+
+/** How far inside the edge of a shape still counts as its edge, so that thin and small shapes can be moved too. */
+export const rimDepth = (shape: Parameters<typeof innerReach>[0], tolerance: number) => Math.min(tolerance, innerReach(shape) * RIM_SHARE);
 
 /** The side or corner of a rectangle under the pointer. Corners reach a little further, since they are what people aim for. */
 export function hitRect(rect: AddedRect, p: Pt, tolerance: number): { grip: Grip; distance: number } | null {
@@ -91,11 +117,14 @@ export function hitRect(rect: AddedRect, p: Pt, tolerance: number): { grip: Grip
   const [hw, hh] = [rect.width / 2, rect.height / 2];
   const [right, bottom] = [q.x < 0 ? -1 : 1, q.y < 0 ? -1 : 1] as const;
   const [dx, dy] = [Math.abs(q.x) - hw, Math.abs(q.y) - hh];
+  const depth = -rimDepth(rect, tolerance);
+  // In the middle part of a thin bar neither of the long sides is meant.
+  if (dx < depth && dy < depth) return null;
   const corner = Math.hypot(dx, dy);
   // On a small rectangle the corners must leave room for the sides between them.
   if (corner <= Math.min(tolerance * 1.4, Math.max(tolerance * 0.5, Math.min(hw, hh) * 0.6))) return { grip: { x: right, y: bottom }, distance: Math.min(corner, tolerance) };
-  const upright = dy <= 0 && Math.abs(dx) <= tolerance;
-  const level = dx <= 0 && Math.abs(dy) <= tolerance;
+  const upright = dy <= 0 && dx >= depth && dx <= tolerance;
+  const level = dx <= 0 && dy >= depth && dy <= tolerance;
   if (upright && (!level || Math.abs(dx) <= Math.abs(dy))) return { grip: { x: right, y: 0 }, distance: Math.abs(dx) };
   if (level) return { grip: { x: 0, y: bottom }, distance: Math.abs(dy) };
   return null;

@@ -20,8 +20,8 @@ import {
 } from "@/lib/construct/aim";
 import type { AddedRect, AddedShape } from "@/lib/construct/combine";
 import { dist } from "@/lib/construct/geometry";
-import { hitRect, hitShapes, type Grip } from "@/lib/construct/hit-test";
-import { sceneOf, type Scene } from "@/lib/construct/scene";
+import { hitRect, hitShapes, innerReach, rimDepth, wholeCircles, type Grip } from "@/lib/construct/hit-test";
+import { isShown, sceneOf, type Scene } from "@/lib/construct/scene";
 import type { SnapContext, SnapHint } from "@/lib/construct/snap";
 import { findAdded, findCircle, FIRST_CIRCLE, FIRST_RECT, useStudio, type Drawing, type DrawTool, type NewShape } from "@/lib/construct/store";
 import { snapRadius } from "@/lib/construct/proportions";
@@ -34,10 +34,14 @@ const REACH = { mouse: 7, touch: 20 };
 /** A finger this close to a shape drags it at once. Further out it pans, and a tap still selects. */
 const FIRM_TOUCH = 10;
 const CENTER_REACH = { mouse: 11, touch: 22 };
+/** The dot in the middle of a selected shape as drawn, however small the shape is. */
+const DOT = { mouse: 6, touch: 12 };
 const MOVE_ZONE = 60;
 const DRAG_START = { mouse: 3, touch: 8 };
 const SNAP = { mouse: 8, touch: 12 };
 const SCALE_SNAP = 14;
+/** Middles this close together look like one. */
+const SAME_SPOT = 1.5;
 
 export type DragPart = "center" | "rim" | "line" | "side" | "turn";
 type Target = CircleShape | LineShape | AddedRect;
@@ -60,18 +64,21 @@ export interface StartPreview {
 
 type Session =
   | { kind: "pan"; from: Pt; view: View; moved: boolean; region: string | null; tap: string | null }
-  | { kind: "shape"; from: Pt; art: Pt; target: Target; part: DragPart; grip: Grip; again: string | null; moved: boolean; context: SnapContext | null }
+  | { kind: "shape"; from: Pt; art: Pt; target: Target; part: DragPart; grip: Grip; click: string; moved: boolean; context: SnapContext | null }
   | { kind: "draw"; tool: DrawTool; from: Pt; start: Pt; context: SnapContext; id: string | null }
   | { kind: "pinch"; art: Pt; gap: number; zoom: number };
 
 interface Grab {
+  /** The shape a drag takes hold of. */
   id: string;
   part: DragPart;
   grip?: Grip;
   /** Screen pixels between the pointer and the shape. */
   distance: number;
-  /** The shape a plain click moves on to when several lie under the pointer. */
-  next?: string | null;
+  /** The shape a plain click selects, if another: clicking again goes through everything under the pointer. */
+  click?: string;
+  /** Only a click counts here. A drag moves the view. */
+  loose?: boolean;
 }
 
 const resizeCursors = ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"];
@@ -83,16 +90,17 @@ function findTarget(drawing: Drawing, id: string): Target | null {
   return findCircle(drawing, id) ?? drawing.run.model.shapes[id] ?? null;
 }
 
-/** How far from its middle a shape can still be picked up by it. */
-const innerReach = (shape: CircleShape | AddedRect) => (shape.kind === "circle" ? shape.r : Math.min(shape.width, shape.height) / 2);
-
 /** Everything whose edge lies under the pointer, nearest first. */
 function edgesAt(drawing: Drawing, scene: Scene, selected: AddedShape | null, p: Pt, tolerance: number): Grab[] {
-  const added = drawing.custom.filter((c) => !drawing.hidden.has(c.id) || c === selected);
+  const added = drawing.custom.filter((c) => isShown(drawing, c) || c === selected);
   const circles = added.flatMap((c) => (c.kind === "circle" ? [findCircle(drawing, c.id)!] : []));
   const known = (id: string) => id in drawing.run.model.shapes || circles.some((c) => c.id === id);
-  const grabs: Grab[] = hitShapes(p, scene.model, scene.guides, circles, tolerance)
-    .filter((h) => known(h.id))
+  const inMiddle = (id: string, distance: number) => {
+    const circle = findCircle(drawing, id);
+    return circle !== null && dist(p, { x: circle.cx, y: circle.cy }) < circle.r && distance > rimDepth(circle, tolerance);
+  };
+  const grabs: Grab[] = hitShapes(p, scene.skeleton, scene.guides, circles, tolerance)
+    .filter((h) => known(h.id) && !inMiddle(h.id, h.distance))
     .map(({ id, part, distance }) => ({ id, part, distance }));
   for (const rect of added) {
     const hit = rect.kind === "rect" ? hitRect(rect, p, tolerance) : null;
@@ -101,42 +109,61 @@ function edgesAt(drawing: Drawing, scene: Scene, selected: AddedShape | null, p:
   return grabs.sort((a, b) => a.distance - b.distance);
 }
 
-/** What the pointer would take hold of at `p`. */
+/** The one after `id`, starting over at the end. */
+const following = (ids: string[], id: string): string => ids[(ids.indexOf(id) + 1) % ids.length];
+
+/**
+ * What the pointer would take hold of at `p`: the handles of the selected shape, then
+ * edges, then middles, then whatever the pointer is inside of, the smallest first.
+ */
 function grabAt(drawing: Drawing, scene: Scene, selection: string | null, p: Pt, zoom: number, touch: boolean): Grab | null {
   const pointer = touch ? "touch" : "mouse";
   const target = selection ? findTarget(drawing, selection) : null;
   const selected = target && target.kind !== "line" ? target : null;
   const fromSelected = selected ? dist(p, { x: selected.cx, y: selected.cy }) * zoom : Infinity;
 
+  // Shapes the user drew can be picked up anywhere inside. A guide is only a line.
+  const inside = drawing.custom
+    .filter((c) => c.op !== "guide" && contains(c, p))
+    .sort((a, b) => areaOf(a) - areaOf(b))
+    .map((c) => c.id);
+  const around = wholeCircles(drawing.run.model).filter((c) => dist(p, { x: c.cx, y: c.cy }) <= c.r).map((c) => c.id);
+  const middles = scene.guides
+    .flatMap((item) => (item.type === "circle" && item.shapeId && findTarget(drawing, item.shapeId) ? [{ id: item.shapeId, r: item.r, d: dist(p, { x: item.cx, y: item.cy }) * zoom }] : []))
+    .filter((c) => c.d <= Math.min(CENTER_REACH[pointer], Math.max(DOT[pointer], c.r * zoom * 0.5)))
+    .sort((a, b) => (Math.abs(a.d - b.d) < SAME_SPOT ? a.r - b.r : a.d - b.d));
+  const stack = [...new Set([...middles.map((c) => c.id), ...inside, ...around])];
+  /** Moves `id` when dragged. A click selects it, or what lies beneath it when it is selected already. */
+  const move = (id: string, distance: number): Grab => {
+    const others = stack.includes(id) ? stack : [id, ...stack];
+    const click = selection && others.includes(selection) ? following(others, selection) : id;
+    return { id, part: "center", distance, click };
+  };
+
   if (selected?.kind === "rect" && dist(p, turnHandle(selected, zoom)) * zoom <= CENTER_REACH[pointer]) {
     return { id: selected.id, part: "turn", distance: 0 };
   }
-  if (selected && fromSelected <= Math.min(CENTER_REACH[pointer], innerReach(selected) * zoom * 0.5)) {
-    return { id: selected.id, part: "center", distance: fromSelected };
+  // The dot in the middle of a thin bar is wider than the bar. Beyond its edge the edge is meant.
+  const beyond = selected?.kind === "rect" && !contains({ ...selected, op: "add" }, p);
+  if (selected && !beyond && fromSelected <= Math.min(CENTER_REACH[pointer], Math.max(DOT[pointer], innerReach(selected) * zoom * 0.5))) {
+    return move(selected.id, fromSelected);
   }
   const edges = edgesAt(drawing, scene, findAdded(drawing, selection), p, REACH[pointer] / zoom);
-  if (edges.length > 0) {
-    const held = edges.findIndex((h) => h.id === selection);
+  const held = edges.findIndex((h) => h.id === selection);
+  if (held >= 0 || (edges.length > 0 && !(middles.length > 0 && middles[0].d < edges[0].distance * zoom))) {
     const hit = edges[Math.max(0, held)];
-    const next = held >= 0 && edges.length > 1 ? edges[(held + 1) % edges.length].id : null;
-    return { ...hit, distance: hit.distance * zoom, next };
+    return { ...hit, distance: hit.distance * zoom, ...(held >= 0 && { click: following(edges.map((h) => h.id), hit.id) }) };
   }
-  if (selected && fromSelected <= Math.min(MOVE_ZONE, innerReach(selected) * zoom * 0.6)) {
-    return { id: selected.id, part: "center", distance: fromSelected };
+  if (middles.length > 0) return move(middles[0].id, middles[0].d);
+  // The logo's own circles have no inside to speak of, so a selected one can be moved from around its middle.
+  if (selected && !findAdded(drawing, selected.id) && fromSelected <= Math.min(MOVE_ZONE, innerReach(selected) * zoom * 0.6)) {
+    return move(selected.id, fromSelected);
   }
-  const drawn = scene.guides.flatMap((item) =>
-    item.type === "circle" && item.shapeId && findTarget(drawing, item.shapeId)
-      ? [{ id: item.shapeId, d: dist(p, { x: item.cx, y: item.cy }) * zoom }]
-      : [],
-  );
-  const cross = drawn.filter((c) => c.d <= CENTER_REACH[pointer]).sort((a, b) => a.d - b.d)[0];
-  if (cross) return { id: cross.id, part: "center", distance: cross.d };
-
-  // Shapes the user drew can be picked up anywhere inside, the smallest first. A guide is only a line.
-  const inside = drawing.custom.filter((c) => c.op !== "guide" && contains(c, p)).sort((a, b) => areaOf(a) - areaOf(b));
-  const under = inside.find((c) => c.id === selection) ?? inside[0];
-  // A finger on a shape that is not selected yet may just as well want to pan.
-  return under ? { id: under.id, part: "center", distance: under.id === selection ? 0 : FIRM_TOUCH + 1 } : null;
+  // Dragging across an upload is for looking around it. A click still tells which circle is meant.
+  if (inside.length === 0) return around.length > 0 ? { ...move(around[0], 0), loose: true } : null;
+  // A finger covers what it points at, so it moves the selected shape. On one that is not selected it may just as well want to pan.
+  if (touch) return selection && inside.includes(selection) ? move(selection, 0) : move(inside[0], FIRM_TOUCH + 1);
+  return move(inside[0], 0);
 }
 
 const NO_GRIP: Grip = { x: 0, y: 0 };
@@ -220,16 +247,20 @@ export function useCanvasPointer({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || (session.current?.kind !== "shape" && session.current?.kind !== "draw")) return;
-      // Heard first and marked as used, so that it does not also clear the selection.
+      const { current } = session;
+      if (!(current?.kind === "shape" && current.moved) && !(current?.kind === "draw" && current.id)) return;
+      // While a shape hangs on the pointer the keyboard only serves the drag. Anything else would pull it out from under the hand.
       event.preventDefault();
-      release();
+      event.stopPropagation();
+      if (event.key === "Escape" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z")) release();
     };
     window.addEventListener("keydown", onKey, { capture: true });
     return () => window.removeEventListener("keydown", onKey, { capture: true });
   }, [release]);
 
   const onPointerDown = (event: PointerEvent<SVGSVGElement>) => {
+    // A number that was typed is applied now, while its shape is still selected.
+    if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
     const at = local(event);
     const touch = event.pointerType === "touch";
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -258,14 +289,15 @@ export function useCanvasPointer({
     const region = tool === "regions" ? ((event.target as Element).getAttribute("data-region") ?? null) : null;
     const grab = !hand && tool === "select" && drawing && scene ? grabAt(drawing, scene, selection, art, view.zoom, touch) : null;
     const target = grab && drawing ? findTarget(drawing, grab.id) : null;
-    const vague = touch && grab !== null && grab.id !== selection && grab.distance > FIRM_TOUCH;
+    const vague = grab?.loose || (touch && grab !== null && grab.id !== selection && grab.distance > FIRM_TOUCH);
     if (!grab || !target || vague) {
-      session.current = { kind: "pan", from: at, view, moved: false, region, tap: grab?.id ?? null };
+      session.current = { kind: "pan", from: at, view, moved: false, region, tap: grab ? (grab.click ?? grab.id) : null };
       if (hand) setCursor("grabbing");
       return;
     }
-    if (selection !== grab.id) select(grab.id);
-    session.current = { kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, again: grab.next ?? null, moved: false, context: null };
+    const click = grab.click ?? grab.id;
+    if (click === grab.id) select(grab.id);
+    session.current = { kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, click, moved: false, context: null };
   };
 
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
@@ -286,7 +318,7 @@ export function useCanvasPointer({
       }
       const grab = panning || store.tool === "regions" ? null : grabAt(drawing, scene, store.selection, art, view.zoom, false);
       store.setHover(grab?.id ?? null);
-      setCursor(panning ? "grab" : grab ? cursorFor(grab.part, grab.grip, findTarget(drawing, grab.id), art) : "default");
+      setCursor(panning ? "grab" : grab && !grab.loose ? cursorFor(grab.part, grab.grip, findTarget(drawing, grab.id), art) : "default");
       return;
     }
 
@@ -327,17 +359,17 @@ export function useCanvasPointer({
     const own = findAdded(drawing, target.id) !== null;
     if (!current.moved) {
       current.moved = true;
+      store.select(target.id);
       store.setHover(null);
       store.beginDrag(DRAG_LABELS[target.kind][part] ?? "Move shape");
     }
-    // Nothing moves along with an added shape, so what it can catch on is settled when the drag starts.
-    if (own && !current.context) current.context = snapContext(drawing, sceneOf(drawing), target.id, reachOf(touch));
-    const context = current.context ?? snapContext(drawing, sceneOf(drawing), target.id, reachOf(touch));
+    // What a shape can catch on is settled when the drag starts. The logo may shift along with it, and chasing that would make it tremble.
+    const context = (current.context ??= snapContext(drawing, sceneOf(drawing), target.id, reachOf(touch)));
     const { patch, hints } = aim(current, own, art, context, keysOf(event));
     const followed = store.dragShape(target.id, patch);
     const now = useStudio.getState().drawing;
     const circle = own || !now ? null : findCircle(now, target.id);
-    const held = circle && now ? confirmed(hints, patch as { cx?: number; cy?: number; r?: number }, circle, context.shapes, now.run.model) : hints;
+    const held = circle && now ? confirmed(hints, circle, now.run.model, context) : hints;
     setDrag({ id: target.id, part, at, resisting: !followed, hints: followed ? held : [] });
     setCursor(!followed ? "not-allowed" : part === "turn" ? "grabbing" : cursorFor(part, current.grip, target, art));
   };
@@ -361,7 +393,7 @@ export function useCanvasPointer({
     }
     if (current.kind === "shape") {
       if (current.moved) store.endGesture();
-      else if (current.again) store.select(current.again);
+      else store.select(current.click);
       return;
     }
     setCursor(panning ? "grab" : "default");

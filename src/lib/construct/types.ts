@@ -316,6 +316,8 @@ export interface PresentationStyle {
   gridColor: string;
   /** null = the colours of the upload. */
   logoColor: string | null;
+  /** The theme put `logoColor` in because the logo's own colours would vanish on it. It is not part of the logo. */
+  standIn?: boolean;
   look: LogoLook;
   lineWidth: number;
   /** 0..1 */

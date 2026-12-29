@@ -4,7 +4,6 @@ import { Circle, Copy, Eye, FlipHorizontal2, Image as ImageIcon, Magnet, Maximiz
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Slider } from "@/components/ui/slider";
 import { clamp } from "@/lib/construct/geometry";
 import { sceneOf, type Scene } from "@/lib/construct/scene";
 import { ownerOf } from "@/lib/construct/added";
@@ -14,9 +13,11 @@ import { accentOf, contrast, themeOf } from "@/lib/construct/themes";
 import type { LineShape, Pt, Shape } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
-import { OpSwitch } from "./controls";
+import { OpSwitch, Range } from "./controls";
 import { CircleHandles, CropMarks, GuideLayer, LogoLayers, RectHandles, RegionLayer, ShapeHighlight, SnapLayer, StartMark } from "./drawing-layers";
+import { focusIsByKeyboard } from "./keyboard";
 import { placedShape, useCanvasPointer, type DragInfo } from "./use-canvas-pointer";
+import { deleteShape } from "./use-shortcuts";
 import { actualSize, fitView, viewBox, zoomAt, type Size, type View } from "./view";
 
 const ZOOM_STEP = 1.25;
@@ -41,22 +42,34 @@ function useSize() {
   return { ref, size };
 }
 
-const isInteractive = (element: Element | null) =>
-  element !== null && element !== document.body && !(element instanceof SVGElement) && element.matches(":focus-visible");
+/** Space belongs to whatever the keyboard has been moved to, and to text. After a click on a button it belongs to the drawing. */
+function takesSpace(element: Element | null): boolean {
+  if (element === null || element === document.body || element instanceof SVGElement) return false;
+  if (element.closest('[role="menu"]') || element.matches('input:not([type="range"], [type="radio"], [type="checkbox"]), textarea')) return true;
+  return focusIsByKeyboard();
+}
 
-/** Space held over the canvas turns the pointer into a hand, unless someone is using the keyboard elsewhere. */
+/** Space held over the canvas turns the pointer into a hand. */
 function useSpacePan(over: React.RefObject<boolean>) {
   const [held, setHeld] = useState(false);
   useEffect(() => {
+    let holding = false;
+    const hold = (on: boolean) => {
+      holding = on;
+      setHeld(on);
+    };
     const down = (event: KeyboardEvent) => {
-      if (event.code !== "Space" || !over.current || isInteractive(document.activeElement)) return;
+      if (event.code !== "Space" || event.defaultPrevented || (!holding && (!over.current || takesSpace(document.activeElement)))) return;
       event.preventDefault();
-      setHeld(true);
+      hold(true);
     };
     const up = (event: KeyboardEvent) => {
-      if (event.code === "Space") setHeld(false);
+      if (event.code !== "Space" || !holding) return;
+      // Letting go would press the button that was clicked last.
+      event.preventDefault();
+      hold(false);
     };
-    const off = () => setHeld(false);
+    const off = () => hold(false);
     window.addEventListener("keydown", down);
     window.addEventListener("keyup", up);
     window.addEventListener("blur", off);
@@ -77,7 +90,7 @@ function linePosition({ angle, offset }: LineShape): string {
   return `Pos ${offset.toFixed(1)}`;
 }
 
-const SNAP_WORDS: Record<Exclude<SnapKind, "scale" | "ratio">, string> = {
+const SNAP_WORDS: Record<Exclude<SnapKind, "scale" | "ratio" | "grid">, string> = {
   concentric: "Same centre",
   tangent: "Touching",
   aligned: "Lined up",
@@ -85,14 +98,17 @@ const SNAP_WORDS: Record<Exclude<SnapKind, "scale" | "ratio">, string> = {
   axis: "On the centre line",
   equal: "Same size",
   "through-center": "Through the centre",
-  grid: "On the grid",
 };
 
 /** At most two relations fit beside the pointer; the rest is drawn as lines. The scale has its own label. */
 function snapWords(hints: SnapHint[]): string {
-  const words = hints.flatMap(({ kind, ratio }) =>
-    kind === "scale" ? [] : [kind === "ratio" ? (ratio === 1 ? "Square" : "Golden rectangle") : SNAP_WORDS[kind]],
-  );
+  const lines = new Set(hints.flatMap(({ axis }) => axis ?? []));
+  const words = hints.flatMap(({ kind, ratio }) => {
+    if (kind === "scale") return [];
+    if (kind === "ratio") return [ratio === 1 ? "Square" : "Golden rectangle"];
+    if (kind === "grid") return [lines.size > 1 ? "On the grid" : "On a grid line"];
+    return [SNAP_WORDS[kind]];
+  });
   return [...new Set(words)].slice(0, 2).join(", ");
 }
 
@@ -116,7 +132,7 @@ function PointerLabel({ drag, scene, drawing, size }: { drag: DragInfo; scene: S
   const flip = drag.at.x > size.width - 260;
   return (
     <div
-      className="pointer-events-none absolute top-0 left-0 z-10 flex items-center gap-2 rounded-lg bg-[var(--slate-1)] px-2.5 py-1.5 font-mono text-[13px] whitespace-pre text-[var(--slate-12)] shadow-lg"
+      className="pointer-events-none absolute top-0 left-0 z-20 flex items-center gap-2 rounded-lg bg-[var(--slate-1)] px-2.5 py-1.5 font-mono text-[13px] whitespace-pre text-[var(--slate-12)] shadow-lg"
       style={{ transform: `translate(${drag.at.x + (flip ? -16 : 16)}px, ${clamp(drag.at.y - 44, 8, size.height - 48)}px) translateX(${flip ? "-100%" : "0"})` }}
     >
       {sizing && scene.scaled && step ? (
@@ -125,7 +141,7 @@ function PointerLabel({ drag, scene, drawing, size }: { drag: DragInfo; scene: S
       {text ? <span>{text}</span> : null}
       {words ? <span className="font-sans text-xs text-[var(--lime-11)]">{words}</span> : null}
       {circle && sizing && scene.scaled && !step && !words && !drag.resisting ? <span className="font-sans text-xs text-[var(--slate-11)]">Off scale</span> : null}
-      {drag.resisting ? <span className="font-sans text-xs text-[var(--red-11)]">Can&apos;t stretch further</span> : null}
+      {drag.resisting ? <span className="font-sans text-xs text-[var(--red-11)]">Further would break the outline</span> : null}
     </div>
   );
 }
@@ -148,7 +164,7 @@ function ToolBar({ drawing, onPlace }: { drawing: Drawing; onPlace: (tool: DrawT
       : []),
   ];
   return (
-    <div role="toolbar" aria-label="Tools" className={cn(FLOAT, "absolute top-3 left-3")}>
+    <div role="toolbar" aria-label="Tools" className={FLOAT}>
       {tools.map(({ id, label, title, icon }) => (
         <Button
           key={id}
@@ -163,7 +179,7 @@ function ToolBar({ drawing, onPlace }: { drawing: Drawing; onPlace: (tool: DrawT
           }}
         >
           {icon}
-          <span className={id === "select" ? "sr-only" : "max-[1099px]:sr-only"}>{label}</span>
+          <span className={id === "select" ? "sr-only" : "@max-[1019px]:sr-only"}>{label}</span>
         </Button>
       ))}
       <span aria-hidden className="mx-1 h-5 w-px bg-[var(--slate-6)]" />
@@ -175,7 +191,7 @@ function ToolBar({ drawing, onPlace }: { drawing: Drawing; onPlace: (tool: DrawT
         onClick={() => setSnapping(!snapping)}
       >
         <Magnet />
-        <span className="max-[1099px]:sr-only">Snap</span>
+        <span className="@max-[1019px]:sr-only">Snap</span>
       </Button>
     </div>
   );
@@ -188,17 +204,12 @@ function OriginalBar() {
   const comparing = useStudio((s) => s.comparing);
   const hold = (on: boolean) => () => setComparing(on);
   return (
-    <div className={cn(FLOAT, "absolute bottom-3 left-3 pl-3")}>
+    <div className={cn(FLOAT, "pl-3")}>
       <ImageIcon className="size-4 text-[var(--slate-11)]" aria-hidden />
-      <span id="original-label" className="ml-1.5 text-[13px] max-[480px]:sr-only">
+      <span id="original-label" className="ml-1.5 text-[13px] @max-[639px]:sr-only">
         Original
       </span>
-      <Slider
-        aria-labelledby="original-label"
-        value={[Math.round(original * 100)]}
-        onValueChange={(next) => setOriginal((Array.isArray(next) ? next[0] : next) / 100)}
-        className="mx-3 w-24 py-2.5 data-horizontal:w-24 [&_[data-slot=slider-thumb]]:size-3.5 [&_[data-slot=slider-track]]:bg-[var(--slate-6)]"
-      />
+      <Range aria-labelledby="original-label" value={Math.round(original * 100)} onChange={(value) => setOriginal(value / 100)} className="mx-3 w-24 @max-[379px]:mx-2 @max-[379px]:w-16" />
       <Button
         variant="ghost"
         aria-pressed={comparing}
@@ -209,14 +220,14 @@ function OriginalBar() {
         onPointerCancel={hold(false)}
         onPointerLeave={hold(false)}
         onKeyDown={(event) => {
-          if (event.key === " " || event.key === "Enter") setComparing(true);
+          if ((event.key === " " && focusIsByKeyboard()) || event.key === "Enter") setComparing(true);
         }}
         onKeyUp={hold(false)}
         onBlur={hold(false)}
         onContextMenu={(event) => event.preventDefault()}
       >
         <Eye />
-        <span className="max-[480px]:sr-only">Hold to compare</span>
+        <span className="@max-[639px]:sr-only">Hold to compare</span>
       </Button>
     </div>
   );
@@ -224,14 +235,14 @@ function OriginalBar() {
 
 function ZoomBar({ zoom, onZoom, onFit, onActual }: { zoom: number; onZoom: (factor: number) => void; onFit: () => void; onActual: () => void }) {
   return (
-    <div className={cn(FLOAT, "absolute right-3 bottom-3")}>
-      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 max-[480px]:hidden")} aria-label="Zoom out" title="Zoom out (−)" onClick={() => onZoom(1 / ZOOM_STEP)}>
+    <div className={cn(FLOAT, "ml-auto")}>
+      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 @max-[479px]:hidden")} aria-label="Zoom out" title="Zoom out (−)" onClick={() => onZoom(1 / ZOOM_STEP)}>
         <Minus />
       </Button>
-      <Button variant="ghost" className={cn(FLOAT_BUTTON, "w-14 px-0 font-mono text-xs")} aria-label={`Zoom ${Math.round(zoom * 100)}%. Set to 100%`} title="Actual size, 100%" onClick={onActual}>
+      <Button variant="ghost" className={cn(FLOAT_BUTTON, "w-14 px-0 font-mono text-xs @max-[379px]:hidden")} aria-label={`Zoom ${Math.round(zoom * 100)}%. Set to 100%`} title="Actual size, 100%" onClick={onActual}>
         {Math.round(zoom * 100)}%
       </Button>
-      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 max-[480px]:hidden")} aria-label="Zoom in" title="Zoom in (+)" onClick={() => onZoom(ZOOM_STEP)}>
+      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 @max-[479px]:hidden")} aria-label="Zoom in" title="Zoom in (+)" onClick={() => onZoom(ZOOM_STEP)}>
         <Plus />
       </Button>
       <Button variant="ghost" className={FLOAT_BUTTON} title="Fit to window (0)" onClick={onFit}>
@@ -257,7 +268,7 @@ function NoticeBar() {
     <div
       role={error ? "alert" : "status"}
       className={cn(
-        "absolute top-16 left-1/2 z-20 flex w-max max-w-[min(460px,calc(100%-24px))] -translate-x-1/2 items-start gap-3 rounded-xl border bg-[var(--slate-2)] py-2 pr-2 pl-3.5 text-[13px] leading-5 text-[var(--slate-12)] shadow-xl",
+        "pointer-events-auto flex w-max max-w-[min(460px,100%)] items-start gap-3 self-center rounded-xl border bg-[var(--slate-2)] py-2 pr-2 pl-3.5 text-[13px] leading-5 text-[var(--slate-12)] shadow-xl",
         error ? "border-[var(--red-8)]" : "border-[var(--slate-7)]",
       )}
     >
@@ -281,14 +292,11 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
   const op = useStudio((s) => s.op);
   const setOp = useStudio((s) => s.setOp);
   const setTool = useStudio((s) => s.setTool);
-  const removeShape = useStudio((s) => s.removeShape);
   const duplicate = useStudio((s) => s.duplicate);
-  // On a narrow canvas it gets a row of its own below the tools.
-  const place = "absolute top-3 right-3 max-[899px]:top-17 max-[899px]:right-auto max-[899px]:left-3";
 
   if (tool === "regions") {
     return (
-      <div className={cn(FLOAT, place, "pl-3.5")}>
+      <div className={cn(FLOAT, "pl-3.5")}>
         <span className="mr-2 text-[13px]">
           <span className="max-[699px]:hidden">Click an area to fill or empty it</span>
           <span className="min-[700px]:hidden">Tap an area to fill it</span>
@@ -301,7 +309,7 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
   }
   if (tool !== "select") {
     return (
-      <div className={cn(FLOAT, place)}>
+      <div className={FLOAT}>
         <OpSwitch value={op} onChange={setOp} />
         <span className="mx-2.5 text-[13px] max-[480px]:sr-only">{DRAW_HINTS[tool]}</span>
       </div>
@@ -314,7 +322,7 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
   const measure = added?.kind === "rect" ? `${whole(added.width)} × ${whole(added.height)}` : shape?.kind === "circle" ? `R ${shape.r.toFixed(1)}` : null;
   if (!added && !shape) return null;
   return (
-    <div className={cn(FLOAT, place, !added && "pl-3.5")}>
+    <div className={cn(FLOAT, !added && "pl-3.5")}>
       {added ? <OpSwitch value={added.op} onChange={setOp} /> : <span className="mr-2 text-[13px]">{shape?.kind === "circle" ? "Circle" : "Straight edge"}</span>}
       {measure ? (
         <span className={cn("mr-1 flex items-center gap-2 font-mono text-[13px]", added && "ml-2.5 max-[599px]:hidden")}>
@@ -326,18 +334,18 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
           <span className="whitespace-nowrap">{measure}</span>
         </span>
       ) : null}
-      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0", added && "max-[480px]:hidden")} aria-label="Edit values" title="Edit values" onClick={() => onEditValues(selection)}>
+      <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0", added && "@max-[479px]:hidden")} aria-label="Edit values" title="Edit values" onClick={() => onEditValues(selection)}>
         <Pencil />
       </Button>
       {added ? (
         <>
-          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0")} aria-label="Duplicate" title="Duplicate (Ctrl+D)" onClick={() => duplicate(selection)}>
+          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 @max-[379px]:hidden")} aria-label="Duplicate" title="Duplicate (Ctrl+D)" onClick={() => duplicate(selection)}>
             <Copy />
           </Button>
-          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0")} aria-label="Mirrored copy" title="Copy to the other side of the centre line" onClick={() => duplicate(selection, true)}>
+          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0 @max-[379px]:hidden")} aria-label="Mirrored copy" title="Copy to the other side of the centre line" onClick={() => duplicate(selection, true)}>
             <FlipHorizontal2 />
           </Button>
-          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0")} aria-label={`Delete ${added.kind === "circle" ? "circle" : "rectangle"}`} title="Delete (Del)" onClick={() => removeShape(selection)}>
+          <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0")} aria-label={`Delete ${added.kind === "circle" ? "circle" : "rectangle"}`} title="Delete (Del)" onClick={() => deleteShape(selection)}>
             <Trash2 />
           </Button>
         </>
@@ -407,7 +415,7 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
   if (!drawing || !scene) return null;
 
   const { run, style } = drawing;
-  const { model } = scene;
+  const { model, skeleton } = scene;
   const theme = themeOf(style);
   const accent = accentOf(style);
   const snapColor = theme.accents.find((color) => color !== accent) ?? accent;
@@ -421,8 +429,8 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
   const selected = tool === "select" ? shapeOf(selection) : null;
   const hovered = tool === "select" && hover !== selection ? shapeOf(hover) : null;
   const partnerOf = (id: string | undefined) => {
-    const pair = model.pairs.find((p) => id !== undefined && p.includes(id) && p[0] !== p[1]);
-    return pair ? model.shapes[pair[0] === id ? pair[1] : pair[0]] : null;
+    const pair = skeleton.pairs.find((p) => id !== undefined && p.includes(id) && p[0] !== p[1]);
+    return pair ? skeleton.shapes[pair[0] === id ? pair[1] : pair[0]] : null;
   };
   const partner = partnerOf(hovered?.id ?? selected?.id);
   const hints = drag?.hints ?? preview?.hints ?? [];
@@ -434,7 +442,7 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
   return (
     <div
       ref={ref}
-      className="relative min-h-0 min-w-0 flex-1 overflow-hidden"
+      className="@container relative min-h-0 min-w-0 flex-1 overflow-hidden"
       style={{ backgroundColor: background }}
       onPointerEnter={() => {
         over.current = true;
@@ -449,8 +457,11 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
         aria-label="Drawing. Drag the edge of a shape to resize it and its centre to move it. With a shape selected, the arrow keys move it, and the square bracket keys resize a circle."
         tabIndex={0}
         viewBox={viewBox(view, frame)}
-        className={cn("absolute inset-0 size-full touch-none outline-none select-none", !size && "invisible")}
-        style={{ cursor: editingRegions && cursor === "default" ? "grab" : cursor }}
+        className={cn(
+          "absolute inset-0 size-full touch-none outline-none select-none [[data-keyboard]_&:focus]:outline-3 [[data-keyboard]_&:focus]:-outline-offset-3 [[data-keyboard]_&:focus]:outline-solid",
+          !size && "invisible",
+        )}
+        style={{ cursor: editingRegions && cursor === "default" ? "grab" : cursor, outlineColor: accent }}
         {...handlers}
       >
         <CropMarks color={theme.ink} zoom={view.zoom} />
@@ -475,13 +486,13 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
           ) : (
             <GuideLayer items={scene.guides} style={style} zoom={view.zoom} />
           )}
-          {partner ? <ShapeHighlight model={model} shape={partner} color={accent} strength="partner" /> : null}
-          {hovered ? <ShapeHighlight model={model} shape={hovered} color={accent} strength="hover" /> : null}
+          {partner ? <ShapeHighlight model={skeleton} shape={partner} color={accent} strength="partner" /> : null}
+          {hovered ? <ShapeHighlight model={skeleton} shape={hovered} color={accent} strength="hover" /> : null}
           {selected ? (
-            <ShapeHighlight model={model} shape={selected} color={drag?.resisting ? "#e5484d" : accent} strength="selected" />
+            <ShapeHighlight model={skeleton} shape={selected} color={drag?.resisting ? "#e5484d" : accent} strength="selected" />
           ) : null}
           {related.map((shape) => (
-            <ShapeHighlight key={shape.id} model={model} shape={shape} color={snapColor} strength="partner" />
+            <ShapeHighlight key={shape.id} model={skeleton} shape={shape} color={snapColor} strength="partner" />
           ))}
           {selected?.kind === "circle" ? (
             <CircleHandles circle={selected} color={drag?.resisting ? "#e5484d" : accent} paper={background} zoom={view.zoom} />
@@ -496,12 +507,16 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
         <div aria-hidden className="absolute inset-x-0 top-0 z-20 h-[3px] animate-in bg-[var(--lime-9)] fill-mode-both delay-200 fade-in" />
       ) : null}
       {drag ? <PointerLabel drag={drag} scene={scene} drawing={drawing} size={frame} /> : null}
-      <NoticeBar />
-      <div className="pointer-events-none absolute inset-0">
-        <ToolBar drawing={drawing} onPlace={(kind) => addShape(placedShape(drawing, kind, scene.centre))} />
-        <SelectionBar drawing={drawing} scene={scene} onEditValues={onEditValues} />
-        {isBlank(drawing) ? null : <OriginalBar />}
-        <ZoomBar zoom={view.zoom} onZoom={zoomBy} onFit={() => setView(null)} onActual={() => setView(actualSize())} />
+      <div className="pointer-events-none absolute inset-3 z-10 flex flex-col gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <ToolBar drawing={drawing} onPlace={(kind) => addShape(placedShape(drawing, kind, scene.centre))} />
+          <SelectionBar drawing={drawing} scene={scene} onEditValues={onEditValues} />
+        </div>
+        <NoticeBar />
+        <div className="mt-auto flex flex-wrap items-end gap-2">
+          {isBlank(drawing) ? null : <OriginalBar />}
+          <ZoomBar zoom={view.zoom} onZoom={zoomBy} onFit={() => setView(null)} onActual={() => setView(actualSize())} />
+        </div>
       </div>
     </div>
   );

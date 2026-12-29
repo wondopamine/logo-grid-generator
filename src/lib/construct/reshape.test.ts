@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ringWithDot, roundedSquare } from "./fixtures";
-import { dist } from "./geometry";
+import { dist, distanceToShape } from "./geometry";
+import { sampleSegment } from "./path";
 import { reshape } from "./reshape";
 import type { CircleShape, Joint, LogoModel, Shape, ShapePatch } from "./types";
 
@@ -48,6 +49,70 @@ function dome(): LogoModel {
       { kind: "corner", x: small.cx + Math.sqrt(small.r ** 2 - (500 - small.cy) ** 2), y: 500 },
       { kind: "corner", x: 300, y: 500 },
     ],
+  );
+}
+
+/** A heart: at either side three ever larger circles that run into each other, from the lobe to the tip. */
+function heart(): LogoModel {
+  /** The larger circle that `c` touches from inside, `by` larger and towards `angle`, and where they touch. */
+  const beyond = (c: CircleShape, id: string, by: number, angle: number) => {
+    const [x, y] = [Math.cos(angle), Math.sin(angle)];
+    const next: CircleShape = { id, kind: "circle", cx: c.cx + by * x, cy: c.cy + by * y, r: c.r + by };
+    return { next, joint: { kind: "smooth" as const, x: c.cx - c.r * x, y: c.cy - c.r * y } };
+  };
+  const lobe: CircleShape = { id: "lobe", kind: "circle", cx: 656, cy: 358, r: 164 };
+  const cheek = beyond(lobe, "cheek", 226, -3.0882);
+  const side = beyond(cheek.next, "side", 470, -2.5291);
+  const twin = (c: CircleShape): CircleShape => ({ ...c, id: `${c.id}-left`, cx: 1000 - c.cx });
+  const opposite = (j: Joint): Joint => ({ ...j, x: 1000 - j.x });
+  const middle = (c: CircleShape, sign: number): Joint => ({ kind: "corner", x: 500, y: c.cy + sign * Math.sqrt(c.r ** 2 - (500 - c.cx) ** 2) });
+  const right = [lobe, cheek.next, side.next];
+  return outline(
+    [...right, ...right.map(twin).reverse()],
+    [cheek.joint, side.joint, middle(side.next, 1), opposite(side.joint), opposite(cheek.joint), middle(lobe, -1)],
+    { mirrorX: 500, pairs: right.map((c) => [c.id, `${c.id}-left`]) },
+  );
+}
+
+/** A bar with a round bite out of its top edge that goes most of the way through. */
+function bitten(): LogoModel {
+  const model = outline(
+    [
+      { id: "top", kind: "line", angle: -Math.PI / 2, offset: -300 },
+      { id: "right", kind: "line", angle: 0, offset: 900 },
+      { id: "bottom", kind: "line", angle: Math.PI / 2, offset: 700 },
+      { id: "left", kind: "line", angle: Math.PI, offset: -100 },
+      { id: "bite", kind: "circle", cx: 500, cy: 440, r: 180 },
+    ],
+    [],
+  );
+  const [loop] = model.layers[0].loops;
+  const corner = (x: number, y: number): Joint => ({ kind: "corner", x, y });
+  const half = Math.sqrt(180 ** 2 - 140 ** 2);
+  const [top, right, bottom, left] = loop.segments;
+  loop.segments = [top, right, bottom, left, { ...top }, { shape: "bite", dir: -1 }];
+  loop.joints = [corner(900, 300), corner(900, 700), corner(100, 700), corner(100, 300), corner(500 - half, 300), corner(500 + half, 300)];
+  return model;
+}
+
+/** Two discs side by side on one layer. */
+function discs(gap: number): LogoModel {
+  const model = outline([{ id: "a", kind: "circle", cx: 400 - gap / 2, cy: 500, r: 100 }], []);
+  const [layer] = model.layers;
+  model.shapes.b = { id: "b", kind: "circle", cx: 600 + gap / 2, cy: 500, r: 100 };
+  layer.loops.push({ id: "other", closed: true, segments: [{ shape: "b", dir: 1 }], joints: [] });
+  return model;
+}
+
+/**
+ * How far the edges of the outline moved sideways, at most. Where a tip went
+ * does not tell much: it shoots along when the edges that meet there are nearly
+ * parallel, however little they move.
+ */
+function sway(before: LogoModel, after: LogoModel): number {
+  const loops = after.layers.flatMap((l) => l.loops);
+  return Math.max(
+    ...loops.flatMap((loop) => loop.segments.flatMap((s, i) => sampleSegment(after, loop, i, 20).map((p) => distanceToShape(before.shapes[s.shape], p)))),
   );
 }
 
@@ -114,5 +179,73 @@ describe("reshape", () => {
     const { model, ok } = reshape(start, start, "ne", { r: Number.NaN });
     expect(ok).toBe(false);
     expect(circle(model, "ne").r).toBeCloseTo(110, 6);
+  });
+
+  it.each<[string, string, (t: number, start: CircleShape) => ShapePatch]>([
+    ["a lobe that shrinks", "lobe", (t, c) => ({ r: c.r - t })],
+    ["a lobe that grows", "lobe", (t, c) => ({ r: c.r + t })],
+    ["a cheek dragged outwards", "cheek", (t, c) => ({ cx: c.cx + t, cy: c.cy })],
+    ["a cheek dragged inwards", "cheek", (t, c) => ({ cx: c.cx - t, cy: c.cy })],
+    ["a side that shrinks", "side", (t, c) => ({ r: c.r - t })],
+  ])("moves the outline of a heart as steadily as the pointer: %s", (_, id, at) => {
+    const start = heart();
+    const step = 2;
+    let shown = start;
+    let leap = 0;
+    for (let t = step; t <= 80; t += step) {
+      const { model } = reshape(start, shown, id, at(t, circle(start, id)));
+      leap = Math.max(leap, sway(shown, model));
+      shown = model;
+    }
+    expect(leap).toBeLessThan(10);
+  });
+
+  it("gets to the same outline however fast the pointer moved", () => {
+    const start = heart();
+    const { r } = circle(start, "lobe");
+    for (const goal of [20, 45, 80]) {
+      const once = reshape(start, start, "lobe", { r: r - goal }).model;
+      let shown = start;
+      for (let t = 1; t <= goal; t++) shown = reshape(start, shown, "lobe", { r: r - t }).model;
+      expect(sway(once, shown)).toBeLessThan(0.01);
+      // And back again in one go.
+      const back = reshape(start, shown, "lobe", { r });
+      expect(back.ok).toBe(true);
+      expect(sway(start, back.model)).toBeLessThan(0.01);
+    }
+  });
+
+  it("stops before the outline crosses itself", () => {
+    const start = bitten();
+    // At a radius of 260 the bite comes out at the bottom.
+    expect(reshape(start, start, "bite", { r: 255 }).ok).toBe(true);
+    const { model, ok } = reshape(start, start, "bite", { r: 280 });
+    expect(ok).toBe(false);
+    expect(circle(model, "bite").r).toBeGreaterThan(259.9);
+    expect(circle(model, "bite").r).toBeLessThan(260.001);
+  });
+
+  it("stops before one outline crosses another of its layer", () => {
+    const start = discs(20);
+    const { model, ok } = reshape(start, start, "a", { cx: 450, cy: 500 });
+    expect(ok).toBe(false);
+    expect(circle(model, "a").cx).toBeGreaterThan(409.9);
+    expect(circle(model, "a").cx).toBeLessThan(410.001);
+  });
+
+  it("lets pen lines cross, which harms nothing", () => {
+    const filled = discs(20);
+    const start = { ...filled, layers: filled.layers.map((layer) => ({ ...layer, mode: "stroke" as const, strokeWidth: 10 })) };
+    const { model, ok } = reshape(start, start, "a", { cx: 450, cy: 500 });
+    expect(ok).toBe(true);
+    expect(circle(model, "a").cx).toBeCloseTo(450, 6);
+  });
+
+  it("keeps a drawing editable that arrives with outlines crossing", () => {
+    const start = discs(-40);
+    const moved = reshape(start, start, "a", { cx: 450, cy: 520 });
+    expect(moved.ok).toBe(true);
+    expect(circle(moved.model, "a")).toMatchObject({ cx: 450, cy: 520, r: 100 });
+    expect(reshape(start, start, "a", { r: 70 }).ok).toBe(true);
   });
 });

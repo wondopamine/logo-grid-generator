@@ -1,12 +1,14 @@
 /** Everything the editor knows, and the history of the drawing. */
 import { create } from "zustand";
-import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
-import { addedId, asCircle, onScale, patchAdded, reflected, type AddedPatch } from "./added";
+import { ARTWORK_SIZE, PHI, TraceError } from "./types";
+import { addedId, asCircle, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
 import { NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
 import { DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
 import { reshape } from "./reshape";
+import { nearestStep } from "./scale";
+import { centreOf } from "./scene";
 import { applyTheme, defaultStyle, THEMES } from "./themes";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
 import type {
@@ -52,6 +54,8 @@ interface Gesture {
   origin: LogoModel;
   /** The outline was changed by hand, so it becomes the base for later stages. */
   reshaped: boolean;
+  /** The same change made again right away counts as part of this one. Never true of a drag. */
+  repeats: boolean;
   /** Waiting for a scheduled run before it can be written to the history. */
   closing: boolean;
 }
@@ -144,7 +148,7 @@ const ORIGINAL_UNDER_SKETCH = 0.3;
 /** Far enough for a copy to be seen beside its original. */
 const COPY_OFFSET = 20;
 
-const STYLE_LABELS: Record<keyof PresentationStyle, string> = {
+const STYLE_LABELS: Record<Exclude<keyof PresentationStyle, "standIn">, string> = {
   background: "Change background",
   gridColor: "Change grid colour",
   logoColor: "Change logo colour",
@@ -164,9 +168,6 @@ export const isBlank = (drawing: Drawing): boolean => drawing.upload.image === n
 export const findAdded = (drawing: Drawing, id: string | null): AddedShape | null =>
   drawing.custom.find((c) => c.id === id) ?? null;
 
-/** Where copies are mirrored. The artwork is centred on the artboard, but a symmetric logo knows its own axis better. */
-export const centreLine = (drawing: Drawing): number => drawing.run.model.mirrorX ?? ARTBOARD / 2;
-
 /** The circle with this id, whether the logo is built from it or the user added it. */
 export function findCircle(drawing: Drawing, id: string): CircleShape | null {
   const added = findAdded(drawing, id);
@@ -177,6 +178,9 @@ export function findCircle(drawing: Drawing, id: string): CircleShape | null {
 
 const exists = (drawing: Drawing, id: string | null) =>
   id !== null && (id in drawing.run.model.shapes || drawing.custom.some((c) => c.id === id));
+
+/** Something that reads the upload again starts from a fresh outline. */
+const EDITS_LOST = "This reads your upload again, so the changes you made to its outline are gone. Undo brings them back.";
 
 const round = (v: number) => Math.round(v * 10) / 10;
 
@@ -236,9 +240,9 @@ export const useStudio = create<StudioState>()((set, get) => {
     if (drawing) set({ drawing: { ...drawing, ...patch } });
   };
 
-  const remember = (label: string, before: Drawing) => {
+  const remember = (label: string, before: Drawing, repeats = false) => {
     set((s) => ({ past: [...s.past, { label, drawing: before }].slice(-HISTORY_LIMIT), future: [] }));
-    lastStep = { label, at: Date.now() };
+    lastStep = { label: repeats ? label : "", at: Date.now() };
   };
 
   const closeGesture = () => {
@@ -247,7 +251,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     const { drawing } = get();
     if (!open || !drawing || drawing === open.before) return;
     if (open.reshaped) patchDrawing({ run: adoptEdit(drawing.run, drawing.run.model) });
-    remember(open.label, open.before);
+    remember(open.label, open.before, open.repeats);
   };
 
   /** Bring the drawing up to date with the options. On failure the options go back to what is on screen. */
@@ -260,7 +264,8 @@ export const useStudio = create<StudioState>()((set, get) => {
     try {
       const run = runPipeline(drawing.upload.image, options, drawing.run);
       const next = { ...drawing, run };
-      set({ drawing: next, busy: null, notice: null, selection: exists(next, selection) ? selection : null });
+      const lost = isEdited((gesture?.before ?? drawing).run) && !isEdited(run);
+      set({ drawing: next, busy: null, notice: lost ? { text: EDITS_LOST, tone: "info" } : null, selection: exists(next, selection) ? selection : null });
     } catch (error) {
       set({
         options: drawing.run.options,
@@ -293,7 +298,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       before = last.drawing;
       set({ past: past.slice(0, -1) });
     }
-    gesture = { label, before, origin: drawing.run.model, reshaped: false, closing: false };
+    gesture = { label, before, origin: drawing.run.model, reshaped: false, repeats: merge, closing: false };
   };
 
   const end = () => {
@@ -444,9 +449,12 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     setTrace: (patch, live = false) => {
-      const { options } = get();
+      const { drawing, options } = get();
       const label = "kind" in patch ? "Change source type" : "gapClose" in patch ? "Close gaps" : "mirror" in patch ? "Mirror" : "Filled areas";
-      setOptions(label, live, { ...options, trace: { ...options.trace, ...patch } });
+      const trace = { ...options.trace, ...patch };
+      // Closing gaps is about an outline. Guessing anew on every step could take that away in the middle of a drag.
+      if ("gapClose" in patch && trace.kind === "auto" && drawing) trace.kind = drawing.run.trace.kind;
+      setOptions(label, live, { ...options, trace });
     },
     setDetail: (detail, live = false) => setOptions("Change detail", live, { ...get().options, detail }),
     setProportions: (patch, live = false) => {
@@ -548,15 +556,21 @@ export const useStudio = create<StudioState>()((set, get) => {
         return;
       }
       const circle = drawing && findCircle(drawing, id);
-      if (circle) setShape(id, { r: snapRadius(circle.r, options.proportions, unit) }, "Snap to scale");
+      if (circle) setShape(id, { r: nearestStep(circle.r, options.proportions, unit) }, "Snap to scale");
     },
     duplicate: (id, mirrored = false) => {
       const { drawing } = get();
       const shape = drawing && findAdded(drawing, id);
       if (!shape) return;
+      // The line that is drawn on the canvas, and that shapes snap to.
+      const { x: axis } = centreOf(drawing.run);
+      if (mirrored && isSymmetric(shape, axis)) {
+        set({ notice: { tone: "info", text: "This shape is already the same on both sides of the centre line." } });
+        return;
+      }
       settle();
       const copy = mirrored
-        ? reflected(shape, centreLine(drawing))
+        ? reflected(shape, axis)
         : { ...shape, cx: shape.cx + COPY_OFFSET, cy: shape.cy + COPY_OFFSET };
       insert(mirrored ? `Mirror ${nameOf(shape)}` : `Duplicate ${nameOf(shape)}`, { ...copy, id: freeId(drawing) }, id);
       set({ status: mirrored ? "Mirrored copy added" : "Copy added" });
@@ -594,8 +608,9 @@ export const useStudio = create<StudioState>()((set, get) => {
     setGuides: (patch, live = false) =>
       change("Change construction", live, () => patchDrawing({ guides: { ...get().drawing!.guides, ...patch } })),
     setStyle: (patch, live = false) =>
-      change(STYLE_LABELS[Object.keys(patch)[0] as keyof PresentationStyle], live, () =>
-        patchDrawing({ style: { ...get().drawing!.style, ...patch } }),
+      change(STYLE_LABELS[Object.keys(patch)[0] as keyof typeof STYLE_LABELS], live, () =>
+        // A colour that is picked is meant, even when a theme would have used the same one.
+        patchDrawing({ style: { ...get().drawing!.style, ...("logoColor" in patch && { standIn: false }), ...patch } }),
       ),
     setTheme: (id) => {
       const theme = THEMES.find((t) => t.id === id);

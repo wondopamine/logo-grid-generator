@@ -1,9 +1,9 @@
 /** Working with the shapes a designer adds: their parts, their measures and their copies. */
 import { addedLoop, type AddedRect, type AddedShape } from "./combine";
-import { signedAngle } from "./geometry";
+import { segmentEnds, signedAngle } from "./geometry";
 import { loopPath } from "./path";
-import { goldenPower, halfModules, ON_SCALE, snapRadius, superscript } from "./scale";
-import { PHI, type CircleShape, type LogoModel, type ProportionOptions, type Pt, type Shape } from "./types";
+import { EXACT, goldenPower, nearestStep, superscript } from "./scale";
+import { PHI, type CircleShape, type LineShape, type LogoModel, type ProportionOptions, type Pt } from "./types";
 
 const PREFIX = "added-";
 
@@ -14,6 +14,9 @@ export const addedId = (n: number): string => `${PREFIX}${n}`;
  * Sides and corners of a rectangle are shapes of their own there, named "added-1:top" and so on.
  */
 export const ownerOf = (id: string): string => (id.startsWith(PREFIX) ? id.split(":")[0] : id);
+
+/** True for an added shape, and for the sides and corners it is made of. */
+export const isAdded = (id: string): boolean => id.startsWith(PREFIX);
 
 /** Everything a patch can change on an added shape. Fields the shape does not have are ignored. */
 export interface AddedPatch {
@@ -78,9 +81,14 @@ export function addedPath(shape: AddedShape): string {
   return loopPath(model, model.layers[0].loops[0]);
 }
 
-/** The circles and lines a shape is made of, for others to snap to. */
-export function partsOf(shape: AddedShape): Shape[] {
-  return addedLoop(shape).shapes;
+/** The straight sides of a rectangle, from corner to corner. */
+export function sidesOf(rect: AddedRect): { line: LineShape; ends: [Pt, Pt] }[] {
+  const { shapes, loop } = addedLoop(rect);
+  return loop.segments.flatMap(({ shape }, i) => {
+    const line = shapes.find((s) => s.id === shape);
+    const ends = segmentEnds(loop, i);
+    return line?.kind === "line" && ends ? [{ line, ends: [ends.from, ends.to] as [Pt, Pt] }] : [];
+  });
 }
 
 export const asCircle = (shape: AddedShape): CircleShape | null =>
@@ -92,14 +100,13 @@ const ratioSteps = (width: number, height: number) => Math.round(goldenPower(Mat
 /** The proportion between two sides, when it is a power of phi. A square counts: it is the power zero. */
 export function ratioLabel(width: number, height: number): string | null {
   const steps = ratioSteps(width, height);
-  const off = Math.max(width, height) / Math.min(width, height) / PHI ** steps - 1;
-  if (Math.abs(off) > ON_SCALE) return null;
+  if (Math.abs(Math.max(width, height) / PHI ** steps - Math.min(width, height)) > EXACT) return null;
   return `1 : ${steps === 0 ? 1 : `φ${steps === 1 ? "" : superscript(steps)}`}`;
 }
 
 const modules = (length: number, unit: number): string | null => {
   const halves = Math.round((2 * length) / unit);
-  if (halves < 1 || Math.abs(length - (halves * unit) / 2) > 0.02 * unit) return null;
+  if (halves < 1 || Math.abs(length - (halves * unit) / 2) > EXACT) return null;
   return `${Math.floor(halves / 2) || ""}${halves % 2 ? "½" : ""}`;
 };
 
@@ -114,15 +121,22 @@ export function rectLabel({ width, height }: AddedRect, { system }: ProportionOp
 /** The same shape with its size on the scale. */
 export function onScale(shape: AddedShape, options: ProportionOptions, unit: number): AddedShape {
   if (options.system === "none" || !(unit > 0)) return shape;
-  if (shape.kind === "circle") return { ...shape, r: snapRadius(shape.r, options, unit) };
+  if (shape.kind === "circle") return { ...shape, r: nearestStep(shape.r, options, unit) };
   if (options.system === "grid") {
-    const fit = (length: number) => halfModules(length, unit) ?? snapRadius(length, options, unit);
-    return { ...shape, width: fit(shape.width), height: fit(shape.height) };
+    return { ...shape, width: nearestStep(shape.width, options, unit), height: nearestStep(shape.height, options, unit) };
   }
   // The longer side stays and the shorter one goes to the nearest golden proportion.
   const long = Math.max(shape.width, shape.height);
   const short = long / PHI ** ratioSteps(shape.width, shape.height);
   return shape.width >= shape.height ? { ...shape, width: long, height: short } : { ...shape, width: short, height: long };
+}
+
+/** Whether a reflection of `shape` about `x` would land on the shape itself. */
+export function isSymmetric(shape: AddedShape, x: number): boolean {
+  if (Math.abs(shape.cx - x) > EXACT) return false;
+  // A rectangle looks the same after half a turn, a square after a quarter.
+  const turns = shape.kind === "rect" ? (2 * shape.angle) / (Math.abs(shape.width - shape.height) < EXACT ? Math.PI / 2 : Math.PI) : 0;
+  return Math.abs(turns - Math.round(turns)) < 1e-4;
 }
 
 /** Reflected left to right about the upright line at `x`. */

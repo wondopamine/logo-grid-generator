@@ -1,19 +1,33 @@
 /** How far a drawing is from the upload it was made from, measured along the whole outline. */
 import { dist } from "./geometry";
 import { sampleLoop } from "./path";
-import type { LogoModel, Pt, TraceResult } from "./types";
+import { ARTWORK_SIZE, type LogoModel, type Pt, type TraceResult } from "./types";
 
 interface Track {
   points: Pt[];
   closed: boolean;
 }
 
-type Measure = (p: Pt) => number;
+/** A point of an outline. */
+interface Spot {
+  p: Pt;
+  before: Pt;
+  after: Pt;
+  /** Unit vector towards the ink. Null where there is no telling: on a pen line, or with the same on both sides. */
+  inward: Pt | null;
+}
+
+/** Spots sorted into cells, so that most of them are never looked at. */
+type Cells = Map<number, Spot[]>;
 
 const STEP = 3;
 const CELL = 16;
-/** Past this many cells the exact distance no longer matters to anyone. */
-const FAR = 64;
+/** Nothing can be further off than the whole logo is long. */
+const FAR = ARTWORK_SIZE;
+/** What is thinner than twice this cannot be seen, like a bar whose sides have fallen together. */
+const HAIR = 0.125;
+/** Height of the bands that edges are sorted into to look up what is inside. */
+const BAND = 4;
 
 function toSegment(p: Pt, a: Pt, b: Pt): number {
   const [dx, dy] = [b.x - a.x, b.y - a.y];
@@ -22,77 +36,138 @@ function toSegment(p: Pt, a: Pt, b: Pt): number {
   return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
 }
 
-const cellOf = (x: number, y: number) => (x + 4096) * 8192 + y + 4096;
-
-/** Distance to the nearest of `tracks`. Points are sorted into cells, so that most of them are never looked at. */
-function distanceTo(tracks: Track[]): Measure {
-  const cells = new Map<number, { p: Pt; before: Pt; after: Pt }[]>();
-  for (const { points, closed } of tracks) {
-    const n = points.length;
-    points.forEach((p, i) => {
-      const key = cellOf(Math.floor(p.x / CELL), Math.floor(p.y / CELL));
-      const entry = {
-        p,
-        before: points[i > 0 ? i - 1 : closed ? n - 1 : 0],
-        after: points[i < n - 1 ? i + 1 : closed ? 0 : n - 1],
-      };
-      const cell = cells.get(key);
-      if (cell) cell.push(entry);
-      else cells.set(key, [entry]);
+/** Tells whether a place is inked, by the even-odd rule that fill layers are painted with. */
+function inkOf(tracks: Track[]): (x: number, y: number) => boolean {
+  const bands = new Map<number, number[]>();
+  for (const { points } of tracks) {
+    points.forEach((b, i) => {
+      const a = points[i > 0 ? i - 1 : points.length - 1];
+      if (a.y === b.y) return;
+      const last = Math.floor(Math.max(a.y, b.y) / BAND);
+      for (let k = Math.floor(Math.min(a.y, b.y) / BAND); k <= last; k++) {
+        const band = bands.get(k);
+        if (band) band.push(a.x, a.y, b.x, b.y);
+        else bands.set(k, [a.x, a.y, b.x, b.y]);
+      }
     });
   }
-  return (p) => {
-    const [cx, cy] = [Math.floor(p.x / CELL), Math.floor(p.y / CELL)];
-    const [fx, fy] = [p.x - cx * CELL, p.y - cy * CELL];
-    // Nothing outside the cells searched so far can be closer than this plus a cell per ring.
-    const margin = Math.min(fx, CELL - fx, fy, CELL - fy);
-    let best = Infinity;
-    for (let ring = 0; ring <= FAR && best > margin + (ring - 1) * CELL; ring++) {
-      for (let x = -ring; x <= ring; x++) {
-        const edge = Math.abs(x) === ring;
-        for (let y = -ring; y <= ring; y += edge || ring === 0 ? 1 : 2 * ring) {
-          for (const { p: q, before, after } of cells.get(cellOf(cx + x, cy + y)) ?? []) {
-            if (dist(p, q) - CELL < best) best = Math.min(best, toSegment(p, before, q), toSegment(p, q, after));
-          }
-        }
-      }
+  return (x, y) => {
+    const band = bands.get(Math.floor(y / BAND));
+    let inside = false;
+    if (!band) return inside;
+    for (let i = 0; i < band.length; i += 4) {
+      const [ay, by] = [band[i + 1], band[i + 3]];
+      if (ay > y !== by > y && x < band[i] + ((band[i + 2] - band[i]) * (y - ay)) / (by - ay)) inside = !inside;
     }
-    return Math.min(best, FAR * CELL);
+    return inside;
   };
 }
 
-/** Points to measure from, at least STEP apart: the contour is far denser than its shape calls for. */
-function thin(points: Pt[]): Pt[] {
-  const kept: Pt[] = [];
-  for (const p of points) if (kept.length === 0 || dist(p, kept[kept.length - 1]) >= STEP) kept.push(p);
+function spotsOf(tracks: Track[], filled: boolean): Spot[] {
+  const ink = filled ? inkOf(tracks) : null;
+  const spots: Spot[] = [];
+  for (const { points, closed } of tracks) {
+    const n = points.length;
+    points.forEach((p, i) => {
+      const before = points[i > 0 ? i - 1 : closed ? n - 1 : 0];
+      const after = points[i < n - 1 ? i + 1 : closed ? 0 : n - 1];
+      if (!ink) {
+        spots.push({ p, before, after, inward: null });
+        return;
+      }
+      const length = dist(before, after) || 1;
+      const x = (before.y - after.y) / length;
+      const y = (after.x - before.x) / length;
+      const here = ink(p.x + HAIR * x, p.y + HAIR * y);
+      const edge = here !== ink(p.x - HAIR * x, p.y - HAIR * y);
+      spots.push({ p, before, after, inward: edge ? (here ? { x, y } : { x: -x, y: -y }) : null });
+    });
+  }
+  return spots;
+}
+
+const cellOf = (x: number, y: number) => (x + 4096) * 8192 + y + 4096;
+
+function cellsOf(spots: Spot[]): Cells {
+  const cells: Cells = new Map();
+  for (const spot of spots) {
+    const key = cellOf(Math.floor(spot.p.x / CELL), Math.floor(spot.p.y / CELL));
+    const cell = cells.get(key);
+    if (cell) cell.push(spot);
+    else cells.set(key, [spot]);
+  }
+  return cells;
+}
+
+/** The other edge of a stroke is no match, however thin the stroke is. */
+const alike = (a: Pt | null, b: Pt | null) => !a || !b || a.x * b.x + a.y * b.y > -0.5;
+
+/** Distance from a spot to the nearest one like it, or anything up to `enough` if there is one that close. */
+function distanceTo(cells: Cells, { p, inward }: Spot, enough: number): number {
+  const [cx, cy] = [Math.floor(p.x / CELL), Math.floor(p.y / CELL)];
+  const [fx, fy] = [p.x - cx * CELL, p.y - cy * CELL];
+  // Nothing outside the cells searched so far can be closer than this plus a cell per ring.
+  const margin = Math.min(fx, CELL - fx, fy, CELL - fy);
+  let best = FAR;
+  for (let ring = 0; best > enough && best > margin + (ring - 1) * CELL; ring++) {
+    for (let x = -ring; x <= ring; x++) {
+      const edge = Math.abs(x) === ring;
+      for (let y = -ring; y <= ring; y += edge || ring === 0 ? 1 : 2 * ring) {
+        const cell = cells.get(cellOf(cx + x, cy + y));
+        if (!cell) continue;
+        for (const { p: q, before, after, inward: other } of cell) {
+          if (dist(p, q) - CELL < best && alike(inward, other)) best = Math.min(best, toSegment(p, before, q), toSegment(p, q, after));
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function farthest(spots: Spot[], cells: Cells, worst: number): number {
+  if (cells.size === 0) return spots.length > 0 ? FAR : worst;
+  for (const spot of spots) worst = Math.max(worst, distanceTo(cells, spot, worst));
+  return worst;
+}
+
+/** Spots to measure from, at least STEP apart: the contour is far denser than its shape calls for. */
+function thin(spots: Spot[]): Spot[] {
+  const kept: Spot[] = [];
+  for (const spot of spots) if (kept.length === 0 || dist(spot.p, kept[kept.length - 1].p) >= STEP) kept.push(spot);
   return kept;
 }
 
-const farthest = (points: Pt[], to: Measure) => points.reduce((worst, p) => Math.max(worst, to(p)), 0);
-
-const sources = new WeakMap<TraceResult, { probes: Pt[]; to: Measure }>();
+const sources = new WeakMap<TraceResult, { probes: Spot[]; cells: Cells }[]>();
 
 function sourceOf(trace: TraceResult) {
   const known = sources.get(trace);
   if (known) return known;
-  const tracks = trace.layers.flatMap((layer) => layer.paths);
-  const source = { probes: tracks.flatMap((track) => thin(track.points)), to: distanceTo(tracks) };
+  const source = trace.layers.map(({ paths, mode }) => {
+    const spots = spotsOf(paths, mode === "fill");
+    return { probes: thin(spots), cells: cellsOf(spots) };
+  });
   sources.set(trace, source);
   return source;
 }
 
 /**
  * The farthest any point of either outline is from the other one, in artboard units.
+ * Edges only match edges of the same colour with their ink on the same side, so a part
+ * that is missing, filled in or has no width left is as far off as the nearest one like it.
  * Never less than half a pixel of the upload, because nothing finer can be known.
  */
 export function drift(trace: TraceResult, model: LogoModel): number {
   const source = sourceOf(trace);
-  const tracks = model.layers.flatMap((layer) =>
-    layer.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed })),
-  );
-  const worst = Math.max(
-    farthest(source.probes, distanceTo(tracks)),
-    farthest(tracks.flatMap((track) => track.points), source.to),
-  );
-  return Math.max(worst, (trace.pixelSize ?? 0) / 2);
+  let worst = (trace.pixelSize ?? 0) / 2;
+  for (let i = 0; i < Math.max(source.length, model.layers.length); i++) {
+    const { probes, cells } = source[i] ?? { probes: [], cells: new Map() };
+    const layer = model.layers[i];
+    const tracks = layer?.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed })) ?? [];
+    const filled = layer?.mode === "fill";
+    const spots = spotsOf(tracks, filled);
+    worst = farthest(spots, cells, worst);
+    // An edge between ink and ink, or paper and paper, cannot be seen and so does not stand for anything in the upload.
+    worst = farthest(probes, cellsOf(filled ? spots.filter((spot) => spot.inward) : spots), worst);
+  }
+  return worst;
 }

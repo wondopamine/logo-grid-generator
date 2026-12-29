@@ -3,9 +3,9 @@ import { clamp } from "./geometry";
 import { goldenUnit, planGolden } from "./golden";
 import { planGrid } from "./grid";
 import { byRatio, circlesOf, evenly, joinParts, partway, splitParts, type Part } from "./parts";
-import { moduleSize, radiusLabel, snapRadius } from "./scale";
+import { EXACT, moduleSize, radiusLabel, snapRadius } from "./scale";
 import { probeOutline } from "./strain";
-import type { FitResult, LogoModel, ProportionOptions, ProportionReport, ProportionResult } from "./types";
+import type { CircleShape, FitResult, LogoModel, ProportionOptions, ProportionReport, ProportionResult } from "./types";
 
 export { snapRadius } from "./scale";
 
@@ -61,15 +61,29 @@ export function applyProportions(fit: FitResult, options: ProportionOptions): Pr
   return { model, report: describeProportions(model, options, unit) };
 }
 
-/** Read a model's radii in the given system without changing it. `unit` fixes the scale; omit to find the best one. */
-export function describeProportions(model: LogoModel, options: ProportionOptions, unit?: number): ProportionReport {
+/** Two shapes can lie on one circle, like the corners at the end of a pill. It is one circle to look at, and counts once. */
+export function distinctCircles(circles: readonly CircleShape[]): CircleShape[] {
+  const seen: CircleShape[] = [];
+  for (const c of circles) {
+    if (!seen.some((s) => Math.abs(s.r - c.r) < EXACT && Math.hypot(s.cx - c.cx, s.cy - c.cy) < EXACT)) seen.push(c);
+  }
+  return seen;
+}
+
+/**
+ * Read a model's radii in the given system without changing it. `unit` fixes the
+ * scale; omit to find the best one. `drawn` tells shapes placed by hand from traced
+ * ones, whose sizes keep a small remainder.
+ */
+export function describeProportions(model: LogoModel, options: ProportionOptions, unit?: number, drawn?: (id: string) => boolean): ProportionReport {
   const { system } = options;
   const scale = system === "none" ? 0 : (unit ?? (system === "grid" ? moduleSize(options) : goldenUnit(model, options)));
   const circles = circlesOf(model);
   const labels: Record<string, string> = {};
   for (const { id, r } of circles) {
-    const label = radiusLabel(r, options, scale);
+    const label = radiusLabel(r, options, scale, drawn?.(id));
     if (label !== null) labels[id] = label;
   }
-  return { unit: scale, labels, onScale: system === "none" ? 0 : Object.keys(labels).length, total: circles.length };
+  const distinct = distinctCircles(circles);
+  return { unit: scale, labels, onScale: system === "none" ? 0 : distinct.filter((c) => labels[c.id] !== undefined).length, total: distinct.length };
 }

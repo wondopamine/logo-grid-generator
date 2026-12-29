@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ringWithDot } from "./fixtures";
 import { modelBounds } from "./path";
 import { sceneOf } from "./scene";
-import { findCircle, useStudio } from "./store";
+import { findCircle, useStudio, type NewShape } from "./store";
 import { blank, rasterize, sketch } from "./test-raster";
 import type { CircleShape, RasterImage } from "./types";
 
@@ -67,6 +67,49 @@ describe("history", () => {
     expect(circles()[0].r).toBeCloseTo(dot.r, 6);
     state().redo();
     expect(circles()[0].r).toBeCloseTo(dot.r + 8, 6);
+  });
+
+  it("undoes a nudge without the drag before it", () => {
+    state().openBlank();
+    const id = state().addShape({ kind: "circle", cx: 500, cy: 500, r: 60 })!;
+    state().beginDrag("Move circle");
+    state().dragShape(id, { cx: 400 });
+    state().endGesture();
+    state().setShape(id, { cx: 399 }, "Move circle");
+    state().setShape(id, { cx: 398 }, "Move circle");
+    state().undo();
+    expect(findCircle(state().drawing!, id)!.cx).toBe(400);
+    state().undo();
+    expect(findCircle(state().drawing!, id)!.cx).toBe(500);
+  });
+
+  it("says so when a setting drops hand edits, and only then", async () => {
+    const [dot] = circles();
+    state().setShape(dot.id, { cx: dot.cx + 20 }, "Move circle");
+    state().setProportions({ system: "golden" });
+    await settled();
+    expect(state().notice).toBeNull();
+    state().setDetail(0.9);
+    await settled();
+    expect(state().notice?.text).toMatch(/Undo brings them back/);
+    state().setDetail(0.8);
+    await settled();
+    expect(state().notice).toBeNull();
+  });
+
+  it("does not guess the kind of source anew while gaps are being closed", async () => {
+    expect(state().options.trace.kind).toBe("auto");
+    const { kind } = state().drawing!.run.trace;
+    state().setTrace({ gapClose: 0.1 }, true);
+    await settled();
+    expect(state().options.trace.kind).toBe(kind);
+  });
+
+  it("remembers which logo colour was picked and which one the theme put in", () => {
+    state().setTheme("night");
+    expect(state().drawing!.style).toMatchObject({ standIn: true });
+    state().setStyle({ logoColor: "#ffffff" });
+    expect(state().drawing!.style).toMatchObject({ logoColor: "#ffffff", standIn: false });
   });
 
   it("forgets a cancelled drag", () => {
@@ -251,6 +294,61 @@ describe("designing on a blank grid", () => {
     expect(findCircle(state().drawing!, state().selection!)).toMatchObject({ id: "added-2", cx: 600, cy: 450, r: 30 });
     state().duplicate("added-1");
     expect(state().drawing!.custom.map((c) => c.id)).toEqual(["added-1", "added-3", "added-2"]);
+  });
+
+  it("does not mirror what is symmetric already", () => {
+    state().addShape({ kind: "circle", cx: 500, cy: 300, r: 60 });
+    state().duplicate("added-1", true);
+    state().addShape({ kind: "rect", cx: 500, cy: 300, width: 60, height: 60, radius: 0, angle: Math.PI / 4 });
+    state().duplicate("added-2", true);
+    expect(state().drawing!.custom).toHaveLength(2);
+    expect(state().notice?.tone).toBe("info");
+    state().setShape("added-2", { angle: 0.3 }, "Turn rectangle");
+    state().duplicate("added-2", true);
+    expect(state().drawing!.custom).toHaveLength(3);
+  });
+
+  it("keeps the labels in place after an undo", () => {
+    const ids = [[500, 520, 200], [430, 470, 30], [570, 470, 30], [500, 600, 75]].map(([cx, cy, r]) => state().addShape({ kind: "circle", cx, cy, r })!);
+    const at = () => sceneOf(state().drawing!).guides.flatMap((g) => (g.type === "text" && g.shapeId === ids[0] ? [[Math.round(g.x), Math.round(g.y)]] : []))[0];
+    const start = at();
+    state().beginDrag("Move circle");
+    // Right through the label of the large circle, so that it has to make way.
+    for (let i = 0; i <= 40; i++) {
+      state().dragShape(ids[3], { cx: 500 + i * 8, cy: 600 - i * 8 });
+      at();
+    }
+    state().endGesture();
+    expect(at()).not.toEqual(start);
+    state().undo();
+    expect(at()).toEqual(start);
+    state().setShape(ids[3], { cx: 501 }, "Move circle");
+    expect(at()).toEqual(start);
+  });
+
+  it("counts the two ends of a pill as two circles, and hides them with the switch", () => {
+    state().addShape({ kind: "rect", cx: 500, cy: 500, width: 294, height: 120, radius: 60, angle: 0 });
+    state().addShape({ kind: "circle", cx: 500, cy: 200, r: 60 });
+    expect(sceneOf(state().drawing!).report.total).toBe(3);
+    const drawn = () => sceneOf(state().drawing!).guides.filter((g) => g.type === "circle").length;
+    expect(drawn()).toBe(3);
+    state().setGuides({ circles: false });
+    expect(drawn()).toBe(0);
+  });
+
+  it("names a size only when it is exact", () => {
+    const { unit } = state().drawing!.run.report;
+    const circle = (r: number): NewShape => ({ kind: "circle", cx: 500, cy: 500, r });
+    const rect = (width: number, height: number): NewShape => ({ kind: "rect", cx: 500, cy: 500, width, height, radius: 0, angle: 0 });
+    const labelled = (shape: NewShape) => {
+      const id = state().addShape(shape)!;
+      return sceneOf(state().drawing!).labels[id] ?? null;
+    };
+    expect(labelled(circle(unit * 1.618034 ** 2))).toBe("φ²");
+    expect(labelled(circle(unit * 1.618034 ** 2 + 0.6))).toBeNull();
+    expect(labelled(rect(300, 300))).toBe("1 : 1");
+    expect(labelled(rect(300, 299))).toBeNull();
+    expect(labelled(rect(100, 62))).toBeNull();
   });
 
   it("changes scale and grid without needing an image", async () => {

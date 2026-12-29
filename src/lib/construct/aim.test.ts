@@ -1,12 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { confirmed, drawnCircle, drawnRect, moveCircle, moveRect, resizeRect, startAt, turnRect, type Keys } from "./aim";
+import { confirmed, drawnCircle, drawnRect, moveCircle, moveRect, resizeCircle, resizeRect, snapContext, startAt, turnRect, type Keys } from "./aim";
 import { toLocal } from "./added";
 import type { AddedRect } from "./combine";
 import { dist } from "./geometry";
 import { hitRect, type Grip } from "./hit-test";
-import type { SnapContext } from "./snap";
-import { PHI, type CircleShape } from "./types";
+import { sceneOf } from "./scene";
+import type { SnapContext, SnapHint } from "./snap";
+import { useStudio } from "./store";
+import { PHI, type CircleShape, type LogoModel } from "./types";
 
 const keys: Keys = { free: false, straight: false };
 const free: Keys = { free: true, straight: false };
@@ -44,7 +46,18 @@ describe("moving", () => {
     // Its left side comes to 497, next to the circle's right edge at 500.
     const { patch, hints } = moveRect(rect, o, { x: -143, y: 40 }, ctx(), keys);
     expect(patch).toEqual({ cx: 560, cy: 340 });
-    expect(hints).toMatchObject([{ kind: "tangent", shapeId: "a", from: { x: 500 }, to: { x: 500, y: 500 } }]);
+    // It passes well above the circle, so the two are level but do not touch.
+    expect(hints).toMatchObject([{ kind: "aligned", shapeId: "a", from: { x: 500 }, to: { x: 500, y: 500 } }]);
+    const beside = moveRect(rect, o, { x: -143, y: 175 }, ctx(), keys);
+    expect(beside.hints).toMatchObject([{ kind: "tangent", shapeId: "a" }]);
+  });
+
+  it("can always go back to where it began", () => {
+    // Four units from its start and six from the line through a's centre: too early to jump there.
+    const c: CircleShape = { id: "c", kind: "circle", cx: 410, cy: 800, r: 30 };
+    expect(moveCircle(c, false, o, { x: -4, y: 0 }, ctx(), keys)).toEqual({ patch: { cx: 406, cy: 800 }, hints: [] });
+    expect(moveCircle(c, false, o, { x: 0, y: 0 }, ctx(), keys).patch).toEqual({ cx: 410, cy: 800 });
+    expect(moveCircle(c, false, o, { x: -6, y: 0 }, ctx(), keys).patch).toEqual({ cx: 400, cy: 800 });
   });
 
   it("swaps the sides of a box on its end", () => {
@@ -56,6 +69,22 @@ describe("moving", () => {
     const { patch, hints } = moveRect(rect, o, { x: -297, y: 204 }, ctx(), keys);
     expect(patch).toEqual({ cx: 400, cy: 500 });
     expect(hints.map((h) => h.kind)).toEqual(["concentric"]);
+  });
+});
+
+describe("resizing a circle", () => {
+  const golden = (r: number) => 100 * PHI ** Math.round(Math.log(r / 100) / Math.log(PHI));
+  const c: CircleShape = { id: "c", kind: "circle", cx: 900, cy: 900, r: 100 };
+  const pull = (by: number, over: Partial<SnapContext>) => resizeCircle(c, { x: 1000, y: 900 }, { x: 1000 + by, y: 900 }, ctx({ shapes: [], snapRadius: golden, ...over }), keys).patch.r;
+
+  it("goes from step to step when the scale is strict", () => {
+    expect([20, 25, 32].map((by) => pull(by, { scaleTolerance: Infinity }).toFixed(1))).toEqual(["100.0", "100.0", "161.8"]);
+  });
+
+  it("lets go of the step it started on sooner than another one catches it", () => {
+    expect(pull(3, { scaleTolerance: 14 })).toBeCloseTo(100, 9);
+    expect(pull(6, { scaleTolerance: 14 })).toBeCloseTo(106, 9);
+    expect(pull(50, { scaleTolerance: 14 })).toBeCloseTo(161.803, 3);
   });
 });
 
@@ -142,14 +171,83 @@ describe("drawing", () => {
 });
 
 describe("hints on the logo's own circles", () => {
-  const model = { shapes: { a }, layers: [], mirrorX: null, pairs: [] };
-  const hints = [{ kind: "concentric" as const, shapeId: "a" }];
-  const got: CircleShape = { id: "m", kind: "circle", cx: 400, cy: 500, r: 30 };
+  const after = (over: Partial<CircleShape> = {}): LogoModel => ({ shapes: { a: { ...a, ...over } }, layers: [], mirrorX: null, pairs: [] });
+  const kinds = (hint: SnapHint, circle: Partial<CircleShape>, model = after()) =>
+    confirmed([hint], { id: "m", kind: "circle", cx: 400, cy: 500, r: 30, ...circle }, model, ctx()).map((h) => h.kind);
 
   it("are dropped when the solver stopped short or moved the target", () => {
-    expect(confirmed(hints, { cx: 400, cy: 500 }, got, [a], model)).toEqual(hints);
-    expect(confirmed(hints, { cx: 400, cy: 500 }, { ...got, cy: 502 }, [a], model)).toEqual([]);
-    expect(confirmed(hints, { cx: 400, cy: 500 }, got, [a], { ...model, shapes: { a: { ...a, cx: 401 } } })).toEqual([]);
+    const hint: SnapHint = { kind: "concentric", shapeId: "a" };
+    expect(kinds(hint, {})).toEqual(["concentric"]);
+    expect(kinds(hint, { cy: 502 })).toEqual([]);
+    expect(kinds(hint, {}, after({ cx: 401 }))).toEqual([]);
+  });
+
+  it("are dropped when the centre slid while the radius was reached", () => {
+    const hint: SnapHint = { kind: "tangent", shapeId: "a" };
+    expect(kinds(hint, { cx: 530, r: 30 })).toEqual(["tangent"]);
+    expect(kinds(hint, { cx: 540, r: 30 })).toEqual([]);
+    expect(kinds({ kind: "through-center", shapeId: "a" }, { cx: 430, r: 30 })).toEqual(["through-center"]);
+    expect(kinds({ kind: "through-center", shapeId: "a" }, { cx: 465, r: 30 })).toEqual([]);
+  });
+
+  it("start at the circle as it is now, not as it was when the drag began", () => {
+    const [hint] = confirmed([{ kind: "equal", shapeId: "a", from: o, to: o }], { ...a, id: "m", cx: 700 }, after(), ctx());
+    expect(hint).toMatchObject({ from: { x: 700, y: 500 }, to: { x: 400, y: 500 } });
+  });
+});
+
+describe("what a drawing offers to snap to", () => {
+  const reach = { snap: 11, scale: 19 };
+  const draw = (radius: number, from = { x: 500, y: 500 }) => {
+    const { drawing } = useStudio.getState();
+    return drawnCircle(from, { x: from.x + radius, y: from.y }, snapContext(drawing!, sceneOf(drawing!), null, reach), keys).shape as CircleShape;
+  };
+  const radii = Array.from({ length: 170 }, (_, i) => 20 + 2 * i);
+  const systemIs = (system: "none" | "golden" | "grid") => {
+    useStudio.getState().openBlank();
+    useStudio.getState().setProportions({ system });
+    return vi.waitFor(() => expect(useStudio.getState().busy).toBeNull());
+  };
+
+  it("gives every circle a golden size in the golden system", async () => {
+    await systemIs("golden");
+    const { unit } = useStudio.getState().drawing!.run.report;
+    for (const r of radii) {
+      const power = Math.log(draw(r).r / unit) / Math.log(PHI);
+      expect(Math.abs(power - Math.round(power))).toBeLessThan(1e-9);
+    }
+  });
+
+  it("gives every circle a place and size on the grid in the grid system", async () => {
+    await systemIs("grid");
+    const cell = 640 / 24;
+    for (const r of radii) {
+      const halves = (2 * draw(r).r) / cell;
+      expect(Math.abs(halves - Math.round(halves))).toBeLessThan(1e-9);
+      const { drawing } = useStudio.getState();
+      const { at } = startAt("circle", { x: 300 + r, y: 700 - r * 0.7 }, snapContext(drawing!, sceneOf(drawing!), null, reach), keys);
+      for (const v of [at.x, at.y]) expect(Math.abs((v - 500) / cell - Math.round((v - 500) / cell))).toBeLessThan(1e-9);
+    }
+  });
+
+  it("follows the pointer without a system, apart from close to a grid line", async () => {
+    await systemIs("none");
+    const free = radii.filter((r) => draw(r).r === r).length;
+    expect(free / radii.length).toBeGreaterThan(0.4);
+  });
+
+  it("says touching only when the outlines meet", async () => {
+    await systemIs("none");
+    const store = useStudio.getState();
+    store.setGuides({ modules: false });
+    store.addShape({ kind: "rect", cx: 300, cy: 570, width: 120, height: 140, radius: 0, angle: 0 });
+    const { drawing } = useStudio.getState();
+    const context = snapContext(drawing!, sceneOf(drawing!), null, reach);
+    const c: CircleShape = { id: "c", kind: "circle", cx: 700, cy: 300, r: 46.7 };
+    const said = (x: number, y: number) => moveCircle(c, true, { x: 700, y: 300 }, { x, y }, context, keys).hints.map((h) => h.kind);
+    // Level with the top of the rectangle, first far to the right of it, then above it.
+    expect(said(733, 451)).toEqual(["aligned"]);
+    expect(said(330, 451)).toContain("tangent");
   });
 });
 
@@ -161,6 +259,15 @@ describe("picking up a rectangle", () => {
     expect(grip(642, 343)).toEqual({ x: -1, y: 1 });
     expect(grip(700, 300)).toBeUndefined();
     expect(grip(780, 300)).toBeUndefined();
+  });
+
+  it("leaves the middle of a thin bar and of a small shape for moving", () => {
+    const bar = { ...rect, height: 18 };
+    expect(hitRect(bar, { x: 670, y: 303 }, 10)).toBeNull();
+    expect(hitRect(bar, { x: 670, y: 308 }, 10)?.grip).toEqual({ x: 0, y: 1 });
+    expect(hitRect(bar, { x: 670, y: 317 }, 10)?.grip).toEqual({ x: 0, y: 1 });
+    const small = { ...rect, width: 20, height: 20 };
+    expect(hitRect(small, { x: 704, y: 303 }, 20)).toBeNull();
   });
 
   it("works in a turned frame", () => {

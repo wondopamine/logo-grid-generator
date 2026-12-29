@@ -21,7 +21,11 @@ export interface SnapHint {
   to?: Pt;
   /** Longer side over shorter side, for "ratio". */
   ratio?: number;
+  /** Which way the grid line is crossed, for "grid". */
+  axis?: Axis;
 }
+
+export type Axis = "x" | "y";
 
 /** A place without an edge, such as the middle of a rectangle. */
 export interface SnapPoint extends Pt {
@@ -31,6 +35,8 @@ export interface SnapPoint extends Pt {
 export interface SnapContext {
   /** Everything that can be snapped to. Exclude the shape being moved. */
   shapes: readonly Shape[];
+  /** The stretches of a line that are really drawn. Further out, a circle can line up with it but not touch it. */
+  ends?: ReadonlyMap<string, readonly (readonly [Pt, Pt])[]>;
   points?: readonly SnapPoint[];
   /** Capture distance in artboard units. Keep it constant on screen: pixels / zoom. */
   tolerance: number;
@@ -38,6 +44,8 @@ export interface SnapContext {
   center?: Pt;
   /** Square grid, lines passing through (500, 500). */
   module?: number;
+  /** Everything goes to the grid that does not catch on something nearer. */
+  strictGrid?: boolean;
   /** Nearest radius on the proportion scale. */
   snapRadius?: (r: number) => number;
   /** How far the scale reaches. Its steps lie far apart, so it can pull harder than the rest. */
@@ -59,8 +67,19 @@ const around = (c: CircleShape, r: number): CircleShape => ({ id: "", kind: "cir
 
 const GRID_ORIGIN = 500;
 const nearestLine = (v: number, module: number) => GRID_ORIGIN + Math.round((v - GRID_ORIGIN) / module) * module;
-/** Grid lines are everywhere, so they only capture from close by. */
+/** Grid lines are everywhere, so they only capture from close by, and leave room between two of them. */
 const GRID_REACH = 0.6;
+const GRID_SHARE = 0.3;
+const gridReach = ({ tolerance, module = 0, strictGrid }: SnapContext) =>
+  strictGrid ? module : Math.min(tolerance * GRID_REACH, module * GRID_SHARE);
+
+const TOUCH = 1e-3;
+
+/** Whether `p`, a point on `line`, lies on a stretch that is drawn. */
+export function onStretch(line: LineShape, p: Pt, ends: SnapContext["ends"], slack = TOUCH): boolean {
+  const stretches = ends?.get(line.id);
+  return !stretches || stretches.some(([a, b]) => dist(a, p) + dist(p, b) <= dist(a, b) + slack);
+}
 
 /** Everything with a middle that something else can share or line up with. */
 const anchorsOf = (ctx: SnapContext): SnapPoint[] => [
@@ -75,9 +94,9 @@ function sharedCentre(p: Pt, ctx: SnapContext): SnapPoint | null {
 
 function centerLoci(p: Pt, r: number, ctx: SnapContext): Locus[] {
   const loci: Locus[] = [];
-  const add = (curve: Shape, kind: SnapKind, rank: number, shapeId?: string, reach = 1) => {
+  const add = (curve: Shape, kind: SnapKind, rank: number, shapeId?: string, reach = ctx.tolerance) => {
     const distance = distanceToShape(curve, p);
-    if (distance <= ctx.tolerance * reach) loci.push({ curve, kind, shapeId, distance, rank });
+    if (distance <= reach) loci.push({ curve, kind, shapeId, distance, rank });
   };
   if (ctx.center) {
     add(vertical(ctx.center.x), "axis", 1);
@@ -101,10 +120,12 @@ function centerLoci(p: Pt, r: number, ctx: SnapContext): Locus[] {
     add(horizontal(a.y), "aligned", 2, a.id);
   }
   if (ctx.module) {
-    add(vertical(nearestLine(p.x, ctx.module)), "grid", 4, undefined, GRID_REACH);
-    add(horizontal(nearestLine(p.y, ctx.module)), "grid", 4, undefined, GRID_REACH);
+    add(vertical(nearestLine(p.x, ctx.module)), "grid", 4, undefined, gridReach(ctx));
+    add(horizontal(nearestLine(p.y, ctx.module)), "grid", 4, undefined, gridReach(ctx));
   }
-  return loci.sort((a, b) => a.distance + a.rank * ctx.tolerance * 0.08 - (b.distance + b.rank * ctx.tolerance * 0.08)).slice(0, 10);
+  const cost = (l: Locus) => l.distance + l.rank * ctx.tolerance * 0.08;
+  loci.sort((a, b) => cost(a) - cost(b));
+  return loci.filter((l, i) => i < 10 || l.kind === "grid");
 }
 
 function hintFor(locus: Locus, at: Pt, ctx: SnapContext): SnapHint {
@@ -113,8 +134,11 @@ function hintFor(locus: Locus, at: Pt, ctx: SnapContext): SnapHint {
   const anchor = anchorsOf(ctx).find((a) => a.id === locus.shapeId);
   const line = ctx.shapes.find((s) => s.id === locus.shapeId);
   if (anchor) hint.to = { x: anchor.x, y: anchor.y };
-  else if (line) hint.to = nearestOnShape(line, at);
-  else if (locus.kind === "axis") hint.to = ctx.center;
+  else if (line) {
+    hint.to = nearestOnShape(line, at);
+    if (line.kind === "line" && !onStretch(line, hint.to, ctx.ends)) hint.kind = "aligned";
+  } else if (locus.kind === "axis") hint.to = ctx.center;
+  else if (locus.kind === "grid" && locus.curve.kind === "line") hint.axis = locus.curve.angle === 0 ? "x" : "y";
   return hint;
 }
 
@@ -128,13 +152,15 @@ export function snapCenter(p: Pt, r: number, ctx: SnapContext): { x: number; y: 
 
   const loci = centerLoci(p, r, ctx);
   if (loci.length === 0) return { x: p.x, y: p.y, hints: [] };
+  // On a strict grid two of its lines always cross close by, so there is no need to settle for one condition.
+  const limit = ctx.strictGrid ? Infinity : ctx.tolerance * 1.3;
 
   let best: { at: Pt; pair: [Locus, Locus]; score: number } | null = null;
   for (let i = 0; i < loci.length; i++) {
     for (let j = i + 1; j < loci.length; j++) {
       for (const at of intersect(loci[i].curve, loci[j].curve)) {
         const d = dist(at, p);
-        if (d > ctx.tolerance * 1.3) continue;
+        if (d > limit) continue;
         const score = d + (loci[i].rank + loci[j].rank) * ctx.tolerance * 0.05;
         if (!best || score < best.score) best = { at, pair: [loci[i], loci[j]], score };
       }
@@ -158,11 +184,19 @@ export function snapResize(c: Pt, r: number, ctx: SnapContext): { r: number; hin
     if (value > 0.5 && Math.abs(value - r) <= reach) candidates.push({ r: value, rank, hint });
   };
   if (ctx.snapRadius) add(ctx.snapRadius(r), 0, { kind: "scale" }, ctx.scaleTolerance);
-  if (ctx.module) add(Math.max(0.5, Math.round((r / ctx.module) * 2) / 2) * ctx.module, 3, { kind: "grid" });
+  // On a scale the radius itself counts. Without one, the rim can come to rest on a grid line.
+  else if (ctx.module) {
+    for (const axis of ["x", "y"] as const) {
+      for (const side of [-1, 1]) {
+        const line = nearestLine(c[axis] + side * r, ctx.module);
+        add((line - c[axis]) * side, 3, { kind: "grid", axis, from: { ...c, [axis]: line } }, gridReach(ctx));
+      }
+    }
+  }
   for (const s of ctx.shapes) {
     if (s.kind === "line") {
       const to = nearestOnShape(s, c);
-      add(Math.abs(lineDistance(s, c)), 1, { kind: "tangent", shapeId: s.id, from: c, to });
+      add(Math.abs(lineDistance(s, c)), 1, { kind: onStretch(s, to, ctx.ends) ? "tangent" : "aligned", shapeId: s.id, from: c, to });
       continue;
     }
     const center = { x: s.cx, y: s.cy };
@@ -182,8 +216,6 @@ export function snapResize(c: Pt, r: number, ctx: SnapContext): { r: number; hin
 /* ------------------------------------------------------------------ */
 /* Rectangles, one direction at a time                                 */
 /* ------------------------------------------------------------------ */
-
-type Axis = "x" | "y";
 
 /** A coordinate worth stopping at. */
 interface Mark {
@@ -228,7 +260,7 @@ function snapAxis(axis: Axis, values: { v: number; edge: boolean }[], ctx: SnapC
   for (const { v, edge } of values) {
     for (const mark of marksFor(axis, v, edge, ctx)) {
       const by = mark.v - v;
-      if (Math.abs(by) > ctx.tolerance * (mark.kind === "grid" ? GRID_REACH : 1)) continue;
+      if (Math.abs(by) > (mark.kind === "grid" ? gridReach(ctx) : ctx.tolerance)) continue;
       const score = Math.abs(by) + (mark.rank + (edge ? 0.5 : 0)) * ctx.tolerance * 0.08;
       if (!best || score < best.score) best = { by, mark, score };
     }
@@ -236,12 +268,17 @@ function snapAxis(axis: Axis, values: { v: number; edge: boolean }[], ctx: SnapC
   return best;
 }
 
-/** The line a stop lies on, drawn from the moving box to what it lines up with. */
-function stopHint(axis: Axis, { mark }: Stop, at: Pt): SnapHint {
+/** The line a stop lies on, drawn from the moving box to what it lines up with. `span` is how far the box reaches along that line. */
+function stopHint(axis: Axis, { mark }: Stop, at: Pt, span: [number, number]): SnapHint {
   const from = { ...at, [axis]: mark.v };
   const hint: SnapHint = { kind: mark.kind, from };
   if (mark.shapeId) hint.shapeId = mark.shapeId;
   if (mark.to) hint.to = { ...mark.to, [axis]: mark.v };
+  if (mark.kind === "grid") hint.axis = axis;
+  if (mark.kind === "tangent" && mark.to) {
+    const along = mark.to[axis === "x" ? "y" : "x"];
+    if (along < span[0] - TOUCH || along > span[1] + TOUCH) hint.kind = "aligned";
+  }
   return hint;
 }
 
@@ -261,7 +298,8 @@ export function snapBox(c: Pt, half: Pt, ctx: SnapContext, only?: Axis): { x: nu
   if (shared && shared === sy?.mark.shapeId && anchorsOf(ctx).some((a) => a.id === shared && dist(a, at) < 1e-6)) {
     return { ...at, hints: [{ kind: "concentric", shapeId: shared, from: at }] };
   }
-  return { ...at, hints: [...(sx ? [stopHint("x", sx, at)] : []), ...(sy ? [stopHint("y", sy, at)] : [])] };
+  const span = (axis: Axis): [number, number] => [at[axis] - half[axis], at[axis] + half[axis]];
+  return { ...at, hints: [...(sx ? [stopHint("x", sx, at, span("y"))] : []), ...(sy ? [stopHint("y", sy, at, span("x"))] : [])] };
 }
 
 /** Longer side over shorter side of the boxes worth stopping at: the square and the golden rectangle. */
@@ -281,7 +319,7 @@ export function snapCorner(
   const at = { x: p.x + (stops.x?.by ?? 0), y: p.y + (stops.y?.by ?? 0) };
 
   // One side sets the size, the other may then settle on a ratio. A grid line gives way to it: there is always another one near.
-  const loose = (axis: Axis) => moves[axis] && (!stops[axis] || stops[axis].mark.kind === "grid");
+  const loose = (axis: Axis) => moves[axis] && (!stops[axis] || (stops[axis].mark.kind === "grid" && !ctx.strictGrid));
   let ratio: { axis: Axis; v: number; value: number; off: number } | null = null;
   for (const axis of ["y", "x"] as const) {
     if (!loose(axis)) continue;
@@ -307,7 +345,8 @@ export function snapCorner(
   }
   for (const axis of ["x", "y"] as const) {
     const stop = stops[axis];
-    if (stop) hints.push(stopHint(axis, stop, at));
+    const other = axis === "x" ? "y" : "x";
+    if (stop) hints.push(stopHint(axis, stop, at, [Math.min(at[other], fixed[other]), Math.max(at[other], fixed[other])]));
   }
   return { ...at, hints };
 }

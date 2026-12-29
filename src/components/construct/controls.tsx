@@ -1,8 +1,7 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import type { AddedOp } from "@/lib/construct/combine";
 import { cn } from "@/lib/utils";
@@ -32,6 +31,10 @@ export function Segmented<T extends string>({
             value={option.value}
             checked={value === option.value}
             onChange={() => onChange(option.value)}
+            onClick={(event) => {
+              // After a click the arrow keys are for the drawing again, not for the next choice in this row.
+              if (event.detail > 0) event.currentTarget.blur();
+            }}
             className="peer absolute inset-0 size-full cursor-pointer opacity-0"
           />
           <span className="flex h-8 items-center justify-center rounded-md px-2 text-[13px] font-medium whitespace-nowrap text-[var(--slate-11)] transition-colors peer-checked:bg-[var(--slate-12)] peer-checked:text-[var(--slate-1)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--lime-9)] peer-hover:not-peer-checked:text-[var(--slate-12)] max-[899px]:h-10">
@@ -52,6 +55,83 @@ const OPS: { value: AddedOp; label: string; hint: string }[] = [
 
 export function OpSwitch({ value, onChange }: { value: AddedOp; onChange: (op: AddedOp) => void }) {
   return <Segmented label="What the shape does to the logo" value={value} options={OPS} fitted onChange={onChange} />;
+}
+
+/** How far a finger goes sideways before it is moving a slider and not scrolling past it. */
+const SLIDE_START = 6;
+
+/** The browser's own slider. It needs no measuring to be drawn, and a finger can scroll the page from it. */
+export function Range({
+  value,
+  min = 0,
+  max = 100,
+  step = 1,
+  disabled,
+  className,
+  onChange,
+  onCommit,
+  ...names
+}: {
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  disabled?: boolean;
+  className?: string;
+  onChange: (value: number) => void;
+  /** The value was let go of. */
+  onCommit?: () => void;
+  "aria-labelledby"?: string;
+}) {
+  const commit = useRef(onCommit);
+  useEffect(() => {
+    commit.current = onCommit;
+  });
+  // React's onChange is the browser's input event. This one comes once, at the end of a drag or a key press.
+  const listen = useCallback((element: HTMLInputElement | null) => {
+    const done = () => commit.current?.();
+    element?.addEventListener("change", done);
+    return () => element?.removeEventListener("change", done);
+  }, []);
+
+  // The browser moves the knob as soon as a finger lands, also when that finger is about to scroll.
+  const landed = useRef<{ x: number; value: number | null } | null>(null);
+  const settle = (keep: boolean) => {
+    const next = landed.current?.value ?? null;
+    landed.current = null;
+    if (keep && next !== null) onChange(next);
+  };
+  return (
+    <input
+      ref={listen}
+      type="range"
+      value={value}
+      min={min}
+      max={max}
+      step={step}
+      disabled={disabled}
+      onPointerDown={(event) => {
+        landed.current = event.pointerType === "touch" ? { x: event.clientX, value: null } : null;
+      }}
+      onPointerMove={(event) => {
+        if (landed.current && Math.abs(event.clientX - landed.current.x) > SLIDE_START) settle(true);
+      }}
+      onPointerUp={() => {
+        if (landed.current === null) return;
+        settle(true);
+        onCommit?.();
+      }}
+      onPointerCancel={() => settle(false)}
+      onChange={(event) => {
+        const next = Number(event.target.value);
+        if (landed.current) landed.current.value = next;
+        else onChange(next);
+      }}
+      className={cn("range", className)}
+      style={{ "--filled": (value - min) / (max - min) } as React.CSSProperties}
+      {...names}
+    />
+  );
 }
 
 export function SliderField({
@@ -87,17 +167,7 @@ export function SliderField({
         </span>
         {readout ? <span className="font-mono text-xs text-[var(--slate-11)]">{readout}</span> : null}
       </div>
-      <Slider
-        aria-labelledby={id}
-        value={[value]}
-        min={min}
-        max={max}
-        step={step}
-        disabled={disabled}
-        onValueChange={(next) => onChange(Array.isArray(next) ? next[0] : next)}
-        onValueCommitted={onCommit}
-        className="py-2.5 [&_[data-slot=slider-thumb]]:size-3.5 max-[899px]:[&_[data-slot=slider-thumb]]:size-5 [&_[data-slot=slider-track]]:bg-[var(--slate-6)]"
-      />
+      <Range aria-labelledby={id} value={value} min={min} max={max} step={step} disabled={disabled} onChange={onChange} onCommit={onCommit} />
       {ends ? (
         <div className="-mt-1 flex justify-between text-xs text-[var(--slate-11)]">
           <span>{ends[0]}</span>
@@ -121,13 +191,13 @@ export function SwitchField({
 }) {
   const id = useId();
   return (
-    <div className="flex min-h-7 items-center justify-between gap-4 max-[899px]:min-h-10">
+    <label className="flex min-h-7 items-center justify-between gap-4 max-[899px]:min-h-10">
       <span id={id} className="text-[13px] text-[var(--slate-12)]">
         {label}
         {hint ? <span className="block text-xs text-[var(--slate-11)]">{hint}</span> : null}
       </span>
       <Switch checked={checked} onCheckedChange={onChange} aria-labelledby={id} />
-    </div>
+    </label>
   );
 }
 
@@ -152,11 +222,16 @@ export function NumberInput({
   const [draft, setDraft] = useState<string | null>(null);
   const shown = String(Number(value.toFixed(precision)));
 
-  const apply = (text: string | null) => {
+  /** The number in the field, or null while there is nothing new in it. */
+  const typed = (): number | null => {
+    const next = Number(draft?.replace(",", "."));
+    return draft === null || draft.trim() === "" || !Number.isFinite(next) ? null : next;
+  };
+  const apply = () => {
+    const next = typed();
     setDraft(null);
-    const next = Number(text?.replace(",", "."));
-    if (text === null || text.trim() === "" || !Number.isFinite(next)) return;
-    if (Math.abs(next - value) >= 0.5 * 10 ** -precision) onChange(Math.max(min, next));
+    // Compared with what was shown: leaving the field must not round a value that was never touched.
+    if (next !== null && Math.abs(next - Number(shown)) >= 0.5 * 10 ** -precision) onChange(Math.max(min, next));
   };
 
   return (
@@ -170,19 +245,20 @@ export function NumberInput({
         autoComplete="off"
         value={draft ?? shown}
         onChange={(event) => setDraft(event.target.value)}
+        data-applied={draft === null ? "" : undefined}
         onFocus={(event) => event.target.select()}
-        onBlur={() => apply(draft)}
+        onBlur={apply}
         onKeyDown={(event) => {
-          if (event.key === "Enter") apply(draft);
+          if (event.key === "Enter") apply();
           if (event.key === "Escape") setDraft(null);
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
             event.preventDefault();
             const step = (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1);
             setDraft(null);
-            onChange(Math.max(min, Number((value + step).toFixed(precision))));
+            onChange(Math.max(min, Number(((typed() ?? value) + step).toFixed(precision))));
           }
         }}
-        className="w-full min-w-0 bg-transparent font-mono text-[13px] text-[var(--slate-12)] outline-none"
+        className="w-full min-w-0 bg-transparent font-mono text-[13px] text-[var(--slate-12)] outline-none max-[899px]:text-base"
       />
     </label>
   );

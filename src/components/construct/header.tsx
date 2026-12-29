@@ -99,7 +99,8 @@ export function Header({ name, onReplace, onBlank }: { name: string | null; onRe
   const redo = useStudio((s) => s.redo);
   const lastDone = useStudio((s) => s.past.at(-1)?.label);
   const lastUndone = useStudio((s) => s.future.at(-1)?.label);
-  const tool = "text-[var(--slate-12)] max-[899px]:size-10";
+  // They stay focusable, so that the keyboard is not thrown off the button when the history runs out.
+  const tool = "text-[var(--slate-12)] max-[899px]:size-10 data-disabled:opacity-50 data-disabled:hover:bg-transparent";
 
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-[var(--slate-6)] bg-[var(--slate-1)] px-4 max-[899px]:gap-1.5 max-[899px]:px-2.5">
@@ -120,10 +121,10 @@ export function Header({ name, onReplace, onBlank }: { name: string | null; onRe
             <span className="max-[700px]:sr-only">Blank grid</span>
           </Button>
           <div className="ml-auto flex items-center gap-1">
-            <Button variant="ghost" size="icon" className={tool} disabled={!lastDone} aria-label="Undo" title={lastDone ? `Undo ${lastDone.toLowerCase()} (${MOD}Z)` : undefined} onClick={undo}>
+            <Button variant="ghost" size="icon" className={tool} disabled={!lastDone} focusableWhenDisabled aria-label="Undo" title={lastDone ? `Undo ${lastDone.toLowerCase()} (${MOD}Z)` : undefined} onClick={undo}>
               <Undo2 />
             </Button>
-            <Button variant="ghost" size="icon" className={tool} disabled={!lastUndone} aria-label="Redo" title={lastUndone ? `Redo ${lastUndone.toLowerCase()} (${MOD}Shift+Z)` : undefined} onClick={redo}>
+            <Button variant="ghost" size="icon" className={tool} disabled={!lastUndone} focusableWhenDisabled aria-label="Redo" title={lastUndone ? `Redo ${lastUndone.toLowerCase()} (${MOD}Shift+Z)` : undefined} onClick={redo}>
               <Redo2 />
             </Button>
           </div>

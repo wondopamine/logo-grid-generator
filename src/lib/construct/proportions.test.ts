@@ -3,7 +3,7 @@ import { fitTrace } from "./fit";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist, distanceToShape, intersect, refreshJoints, smoothGap } from "./geometry";
 import { sampleLoop } from "./path";
-import { applyProportions, describeProportions, snapRadius } from "./proportions";
+import { applyProportions, describeProportions, distinctCircles, snapRadius } from "./proportions";
 import { mirrorShape, solveModel } from "./solver";
 import { seeded } from "./test-raster";
 import { PHI, type CircleShape, type LineShape, type LogoModel, type ProportionOptions, type Pt, type Shape, type TraceResult } from "./types";
@@ -517,8 +517,10 @@ describe("random logos", () => {
   const check = (model: LogoModel, options: ProportionOptions) => {
     const { model: moved, report } = apply(model, options);
     expectSound(moved);
-    expect(report.total).toBe(circles(model).length);
-    expect(report.onScale).toBe(Object.keys(report.labels).length);
+    // Two that end up in one place are one circle.
+    const distinct = distinctCircles(circles(moved));
+    expect(report.total).toBe(distinct.length);
+    expect(report.onScale).toBe(distinct.filter((c) => report.labels[c.id]).length);
     expect(report.unit).toBeGreaterThan(0);
     return { moved, report };
   };

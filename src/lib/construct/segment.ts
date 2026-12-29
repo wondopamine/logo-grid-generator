@@ -1,7 +1,8 @@
 /** Splits a traced path into the fewest arcs and straight lines that explain it. */
 import { Moments } from "./circle-fit";
-import { clamp, signedAngle } from "./geometry";
-import type { Pt } from "./types";
+import { clamp, dist, distanceToShape, intersect, midpoint, nearestOnShape, signedAngle, tangentAt } from "./geometry";
+import { mirrorShape } from "./solver";
+import type { Pt, Shape } from "./types";
 
 /** A path resampled to even steps. */
 export interface Course {
@@ -19,6 +20,8 @@ export interface Limits {
   tolerance: number;
   /** The same as a share of a stretch's length, which is what counts for short ones. */
   slack: number;
+  /** Distance the upload's pixels cannot tell, which a shape is never blamed for. */
+  blur: number;
   /** Distance either side of a breakpoint that is not held against the shapes: corners arrive rounded. */
   trim: number;
   /** Length over which an average error of `tolerance` costs as much as one more shape. */
@@ -27,6 +30,8 @@ export interface Limits {
   smoothAngle: number;
   /** Curves tighter than this are corners that the pen or the pixels have blunted. */
   grain: number;
+  /** Outline to look at on either side to tell that it turns on the spot. 0 when no corner can be trusted to be one. */
+  bite: number;
 }
 
 export type PieceShape =
@@ -50,8 +55,16 @@ const LINE_PRICE = 0.75;
 /** A line this short says little more than an arc does, and must not flatten small roundings. */
 const SHORT_LINE_PRICE = 0.98;
 const ARC_PRICE = 1;
+/** For an arc that glosses over a corner of the outline, however small: a square end is no round one. */
+const CORNER_PRICE = 1;
 const BLUNT_PRICE = 0.3;
+/** For every grain by which a completed corner reaches further than the usual one and a half. */
+const TIP_PRICE = 2;
 const MOST_CANDIDATES = 560;
+/** Turn in excess of its surroundings that makes a spot on the outline a corner. */
+const SHARP = 0.5;
+/** Corners nearer together than this many times the outline looked at to find one, on average, are noise. */
+const CROWDED = 4;
 
 export function makeCourse(points: Pt[], closed: boolean, step: number): Course {
   const count = points.length;
@@ -93,6 +106,16 @@ export interface AxisEnds {
   end: boolean;
 }
 
+/**
+ * Whether two sides end a stroke instead of closing up in a tip. They run back past each other,
+ * and `inside`, their distance at the other end of the shorter one, is much the same.
+ */
+export function isStrokeEnd(before: Side, after: Side, inside: number, { grain, tolerance }: Limits): boolean {
+  const opposed = before.along.x * after.along.x + before.along.y * after.along.y < -0.7;
+  const width = dist(before.at, after.at);
+  return opposed && inside < 1.5 * width + 2 * tolerance && tipLength(before, after, tolerance) > 2 * grain;
+}
+
 interface Choice {
   cost: number;
   shape: PieceShape;
@@ -100,10 +123,40 @@ interface Choice {
   onAxis: boolean;
 }
 
+/** One side of a corner: the spot on the shape nearest the outline, and the way the outline runs there. */
+export interface Side {
+  shape: Shape;
+  at: Pt;
+  along: Pt;
+}
+
+export function sideAt(shape: PieceShape, dir: 1 | -1, p: Pt): Side {
+  const whole = { ...shape, id: "" } as Shape;
+  return { shape: whole, at: nearestOnShape(whole, p), along: tangentAt(whole, dir, p) };
+}
+
+/** How far off the two sides of a corner meet when they are continued. Infinity for sides that never do, like those of a stroke. */
+export function tipLength(before: Side, after: Side, slack: number): number {
+  const [a, b] = [before.along, after.along];
+  const [p, q] = [before.at, after.at];
+  const meets = intersect(before.shape, after.shape);
+  // Curves can just miss each other where the straight continuation of their ends meets.
+  const cross = a.x * b.y - a.y * b.x;
+  if (Math.abs(cross) > 1e-9) {
+    const t = ((q.x - p.x) * b.y - (q.y - p.y) * b.x) / cross;
+    meets.push({ x: p.x + t * a.x, y: p.y + t * a.y });
+  }
+  const ahead = (m: Pt) => (m.x - p.x) * a.x + (m.y - p.y) * a.y > -slack && (m.x - q.x) * b.x + (m.y - q.y) * b.y < slack;
+  return meets.reduce((least, m) => (ahead(m) ? Math.min(least, dist(m, midpoint(p, q))) : least), Infinity);
+}
+
 /** Prices any stretch of a course as one arc or one line. */
 class Pricer {
   private readonly moments: Moments;
   private readonly trim: number;
+  readonly corners: number[];
+  /** Corners before each sample. */
+  private readonly passed: Uint16Array;
   /** Mean squared error of the better shape in the last call, for pruning. */
   lastError = 0;
 
@@ -117,6 +170,10 @@ class Pricer {
     this.axis = axis;
     this.moments = new Moments(course.xs, course.ys, axis?.x);
     this.trim = Math.round(limits.trim / course.step);
+    this.corners = corners(course, limits);
+    this.passed = new Uint16Array(course.xs.length + 1);
+    const sharp = new Set(this.corners);
+    for (let k = 0; k < course.xs.length; k++) this.passed[k + 1] = this.passed[k] + (sharp.has(k % course.n) ? 1 : 0);
   }
 
   /** Cheapest explanation of samples [i, j], or null when it cannot beat `budget`. */
@@ -167,6 +224,8 @@ class Pricer {
     }
     const length = (to - from) * course.step;
     if (length > 2.6 * limits.grain) return Infinity;
+    // A flat end has a corner on either side; a blunted tip is a single one. The shapes beside it may have hidden theirs in what is trimmed.
+    if (this.cornersIn(i - this.trim, j + this.trim) > 1) return Infinity;
     const window = Math.max(2, Math.round((0.8 * limits.grain) / course.step));
     const before = this.heading(from - window, from);
     const after = this.heading(to, to + window);
@@ -183,6 +242,71 @@ class Pricer {
     const width = Math.hypot(q.x - p.x, q.y - p.y);
     if (turn > 3.05 || (width / 2) * Math.tan(turn / 2) > 1.2 * limits.grain) return Infinity;
     return BLUNT_PRICE + (0.1 * length) / limits.grain;
+  }
+
+  /**
+   * What it costs on top to complete the corner that `before` and `after` leave open between samples i and j.
+   * Unlike the outline right beside a gap, the shapes tell a tip from the square end of a thin stroke, whose sides never meet.
+   */
+  completion(before: Choice | null, i: number, j: number, after: Choice | null): number {
+    // On the axis the missing side is the reflection of the other one.
+    const from = this.side(before, i) ?? this.reflect(this.side(after, j));
+    const to = this.side(after, j) ?? this.reflect(this.side(before, i));
+    if (!from || !to) return 0;
+    return TIP_PRICE * Math.max(0, tipLength(from, to, this.limits.tolerance) / this.limits.grain - 1.5);
+  }
+
+  /**
+   * The end of a thin stroke between two shapes that were left to hand over somewhere along it.
+   * It is shorter than the outline that is allowed to go astray at a corner, so nothing else stands up for it.
+   */
+  strokeEnd(before: Piece | null, after: Piece | null): Piece | null {
+    const { limits } = this;
+    const at = before ? before.to : after!.from;
+    const a = this.side(before, at) ?? this.reflect(this.side(after, at));
+    const b = this.side(after, at) ?? this.reflect(this.side(before, at));
+    if (!a || !b) return null;
+    const back = Math.min(...[before, after].map((side) => (side ? side.to - side.from : Infinity)));
+    const inner = this.look(before ? at - back : at + back);
+    const inside = before && after ? distanceToShape(after.shape as Shape, inner) : 2 * Math.abs(inner.x - this.axis!.x);
+    if (!isStrokeEnd(a, b, inside, limits)) return null;
+    const width = dist(a.at, b.at);
+    if (width < 0.5 * limits.tolerance) return null;
+    // Out along the stroke, and across it from one side to the other.
+    const out = { x: a.along.x - b.along.x, y: a.along.y - b.along.y };
+    const size = Math.hypot(out.x, out.y);
+    const way = Math.sign(out.x * (b.at.y - a.at.y) - out.y * (b.at.x - a.at.x));
+    const across = { x: (-out.y * way) / size, y: (out.x * way) / size };
+    const astray = (piece: Piece, k: number) => distanceToShape(piece.shape as Shape, this.look(k)) > 0.2 * width;
+    let from = at;
+    let to = at;
+    if (before) while (from > before.from + 2 && (from === at || astray(before, from))) from--;
+    if (after) while (to < after.to - 2 && (to === at || astray(after, to))) to++;
+    const reach = (k: number) => (this.look(k).x * out.x + this.look(k).y * out.y) / size;
+    let tip = at;
+    for (let k = from; k <= to; k++) if (reach(k) > reach(tip)) tip = k;
+    const p = this.look(tip);
+    const angle = Math.atan2(-across.x, across.y);
+    const shape: PieceShape = { kind: "line", angle, offset: p.x * Math.cos(angle) + p.y * Math.sin(angle) };
+    return { from, to, lead: 0, tail: 0, shape, dir: 1, ...(before && after ? {} : { onAxis: before ? ("end" as const) : ("start" as const) }) };
+  }
+
+  private side(of: { shape: PieceShape; dir: 1 | -1 } | null, k: number): Side | null {
+    return of && sideAt(of.shape, of.dir, this.look(k));
+  }
+
+  private reflect(side: Side | null): Side | null {
+    const { axis } = this;
+    if (!axis || !side) return null;
+    const { shape, at, along } = side;
+    return { shape: mirrorShape(shape, axis.x), at: { x: 2 * axis.x - at.x, y: at.y }, along: { x: along.x, y: -along.y } };
+  }
+
+  /** Sharp corners of the outline among samples a to b. */
+  private cornersIn(a: number, b: number): number {
+    const lift = a < 0 && this.course.closed ? this.course.n : 0;
+    const end = this.passed.length - 1;
+    return this.passed[Math.min(b + lift + 1, end)] - this.passed[Math.max(a + lift, 0)];
   }
 
   private heading(a: number, b: number): number {
@@ -213,7 +337,7 @@ class Pricer {
     const count = moments.select(from, to + 1, mirrored);
     if (count < 2) return null;
     const length = (j - i) * step;
-    const tolerance = Math.min(limits.tolerance, limits.slack * length);
+    const tolerance = Math.min(limits.tolerance, Math.max(limits.slack * length, limits.blur));
     const spread = length / (limits.patience * limits.tolerance * limits.tolerance);
     const jump = Math.max(1, Math.floor((to - from) / 18));
     let best: Choice | null = null;
@@ -258,7 +382,7 @@ class Pricer {
       }
       // Very flat arcs are awkward to draw with, so they have to earn their place.
       const flat = 0.25 * Math.max(0, Math.log2(arc.r / 1000));
-      const cost = ARC_PRICE + flat + arc.mse * spread + penalty(worst / tolerance);
+      const cost = ARC_PRICE + flat + arc.mse * spread + penalty(worst / tolerance) + CORNER_PRICE * this.cornersIn(from + 1, to - 1);
       if (cost < least) {
         const sweep = this.sweep(arc, from, to, jump);
         const travelled = (to - from) * step;
@@ -300,59 +424,103 @@ interface Cuts {
   blunt: boolean[];
 }
 
+/** Samples where the outline turns on the spot, which a tight curve does not: that turns as much a little further on. */
+function corners({ xs, ys, n, step, closed }: Course, { bite }: Limits): number[] {
+  const h = Math.round(bite / step);
+  if (h < 2 || n < 4 * h) return [];
+  const turns = Float64Array.from({ length: n }, (_, k) => {
+    if (!closed && (k < h || k >= n - h)) return 0;
+    const i = k < h ? k + n : k;
+    return signedAngle(Math.atan2(ys[i + h] - ys[i], xs[i + h] - xs[i]) - Math.atan2(ys[i] - ys[i - h], xs[i] - xs[i - h]));
+  });
+  const found: number[] = [];
+  turns.forEach((turn, k) => {
+    const here = Math.abs(turn);
+    if (here < SHARP) return;
+    const beside = (by: number) => Math.max(0, turns[(k + by + n) % n] * Math.sign(turn));
+    if (here - (beside(h) + beside(-h)) / 2 < SHARP) return;
+    for (let by = 1; by <= h; by++) if (beside(by) > here || beside(-by) >= here) return;
+    found.push(k);
+  });
+  // An outline that turns everywhere is a shaky one.
+  return found.length * CROWDED * h > n ? [] : found;
+}
+
 const spacing = (course: Course, limits: Limits) => Math.max(1, Math.ceil(course.n / MOST_CANDIDATES), Math.round((0.75 * limits.trim) / course.step));
 
 /** Dynamic programme over breakpoints [0 .. last] of an open course, or of a closed one opened at `origin`. */
 function cheapest(course: Course, pricer: Pricer, origin: number, limits: Limits): Cuts {
   const last = course.closed ? course.n : course.n - 1;
   const every = spacing(course, limits);
-  const marks: number[] = [];
-  for (let k = 0; k < last; k += every) marks.push(k);
-  if (marks.length > 1 && last - marks[marks.length - 1] < every / 2) marks.pop();
+  const marks = pricer.corners.map((k) => (k - origin + course.n) % course.n).filter((k) => k > 0 && k < last);
+  for (let k = 0; k < last - every / 2 || k === 0; k += every) marks.push(k);
   marks.push(last);
+  marks.sort((a, b) => a - b);
+  // The short end of a thin stroke would fall between marks that are evenly spread, so corners have their own.
+  marks.splice(0, marks.length, ...marks.filter((k, i) => k !== marks[i - 1]));
   const m = marks.length;
-  /** Cheapest way to explain everything up to a mark, ending with a shape, and ending with either. */
+  /** Cheapest way to explain everything up to a mark, ending with a shape, and ending with a blunted corner after one. */
   const shaped = new Float64Array(m).fill(Infinity);
-  const any = new Float64Array(m).fill(Infinity);
+  const tipped = new Float64Array(m).fill(Infinity);
+  /** The shape that ends at a mark, the mark it starts from, and whether a blunted corner comes before it. */
+  const shapes = new Array<Choice | null>(m).fill(null);
   const back = new Int32Array(m);
+  const afterTip = new Uint8Array(m);
+  /** Where the blunted corner that ends at a mark starts. */
   const skip = new Int32Array(m).fill(-1);
-  shaped[0] = any[0] = 0;
+  shaped[0] = 0;
   const shortest = Math.max(3, Math.round((limits.trim * 1.5) / course.step));
   const hopeless = (2.5 * limits.tolerance) ** 2;
-  const reach = Math.ceil((2.6 * limits.grain) / (course.step * every));
+  const reach = (2.6 * limits.grain) / course.step + every;
   for (let j = 1; j < m; j++) {
     let misses = 0;
     for (let i = j - 1; i >= 0; i--) {
-      if (marks[j] - marks[i] < shortest || !Number.isFinite(any[i])) continue;
+      const before = Math.min(shaped[i], tipped[i]);
+      if (marks[j] - marks[i] < shortest || !Number.isFinite(before)) continue;
       // One shape cannot close on itself with a corner; whole circles are recognised elsewhere.
       if (course.closed && i === 0 && j === m - 1) continue;
-      const choice = pricer.price(origin + marks[i], origin + marks[j], shaped[j] - any[i]);
-      if (choice && any[i] + choice.cost < shaped[j]) {
-        shaped[j] = any[i] + choice.cost;
-        back[j] = i;
+      const choice = pricer.price(origin + marks[i], origin + marks[j], shaped[j] - before);
+      if (choice) {
+        const completed = tipped[i] < shaped[i] ? tipped[i] + pricer.completion(shapes[skip[i]], origin + marks[skip[i]], origin + marks[i], choice) : Infinity;
+        const tip = completed < shaped[i];
+        const cost = (tip ? completed : shaped[i]) + choice.cost;
+        if (cost < shaped[j]) {
+          shaped[j] = cost;
+          shapes[j] = choice;
+          back[j] = i;
+          afterTip[j] = tip ? 1 : 0;
+        }
       }
       misses = pricer.lastError > hopeless ? misses + 1 : 0;
       if (misses > 12) break;
     }
-    any[j] = shaped[j];
-    for (let i = Math.max(0, j - reach); i < j; i++) {
+    // A closed course opens where a shape starts, so a corner may end it but not begin it.
+    for (let i = j - 1; i >= (course.closed ? 1 : 0) && marks[j] - marks[i] <= reach; i--) {
       const cost = shaped[i] + pricer.blunt(origin + marks[i], origin + marks[j]);
-      if (cost < any[j]) {
-        any[j] = cost;
+      if (cost < tipped[j]) {
+        tipped[j] = cost;
         skip[j] = i;
       }
     }
   }
+  const end = m - 1;
+  if (!Number.isFinite(Math.min(shaped[end], tipped[end]))) return { at: [origin, origin + last], blunt: [false] };
+  let tip = false;
+  if (tipped[end] < shaped[end]) {
+    let first: Choice | null = null;
+    if (course.closed) for (let j = skip[end]; j > 0; j = afterTip[j] ? skip[back[j]] : back[j]) first = shapes[j];
+    tip = !Number.isFinite(shaped[end]) || tipped[end] + pricer.completion(shapes[skip[end]], origin + marks[skip[end]], origin + marks[end], first) < shaped[end];
+  }
   const at: number[] = [origin + last];
   const blunt: boolean[] = [];
-  if (!Number.isFinite(any[m - 1])) return { at: [origin, origin + last], blunt: [false] };
-  for (let j = m - 1; j > 0; ) {
-    if (skip[j] >= 0) {
+  for (let j = end; j > 0; ) {
+    if (tip) {
       j = skip[j];
       at.push(origin + marks[j]);
       blunt.push(true);
       if (j === 0) break;
     }
+    tip = afterTip[j] === 1;
     j = back[j];
     at.push(origin + marks[j]);
     blunt.push(false);
@@ -421,7 +589,37 @@ function toPieces({ at, blunt }: Cuts, pricer: Pricer, course: Course): Piece[] 
       ...(choice.onAxis ? { onAxis: k === 0 ? ("start" as const) : ("end" as const) } : {}),
     });
   }
-  return pieces;
+  return withEnds(pieces, pricer, course);
+}
+
+/** Close strokes whose sides were joined up directly. */
+function withEnds(pieces: Piece[], pricer: Pricer, { closed, n }: Course): Piece[] {
+  const out: Piece[] = [];
+  const last = pieces.length - 1;
+  if (last < 0) return pieces;
+  if (!closed && !pieces[0].onAxis) {
+    const end = pricer.strokeEnd(null, pieces[0]);
+    if (end) {
+      out.push(end);
+      pieces[0] = { ...pieces[0], from: end.to, lead: 0 };
+    }
+  }
+  pieces.forEach((piece, k) => {
+    const wraps = k === last;
+    const next = wraps ? out[0] : pieces[k + 1];
+    let end: Piece | null = null;
+    if (!wraps) end = pricer.strokeEnd(piece, next);
+    else if (!closed) end = piece.onAxis ? null : pricer.strokeEnd(piece, null);
+    else if (last > 0) end = pricer.strokeEnd(piece, { ...next, from: next.from + n, to: next.to + n });
+    if (!end) {
+      out.push(piece);
+      return;
+    }
+    out.push({ ...piece, to: end.from, tail: 0 }, end);
+    if (!wraps) pieces[k + 1] = { ...next, from: end.to, lead: 0 };
+    else if (closed) out[0] = { ...next, from: end.to - n, lead: 0 };
+  });
+  return out;
 }
 
 /** How abruptly the outline changes between two pieces: a corner beats any change of curvature. */

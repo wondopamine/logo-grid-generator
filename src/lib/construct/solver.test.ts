@@ -344,6 +344,18 @@ describe("editShape", () => {
     expect(editShape(model, id, patch).ok).toBe(false);
   });
 
+  it("gives goals next to each other outlines next to each other", () => {
+    const start = capsule();
+    let before = start;
+    for (let t = 0.5; t <= 150; t += 0.5) {
+      const result = editShape(start, "top", { cx: 500 + t, cy: 300 + t / 3 });
+      expect(result.ok).toBe(true);
+      expectSound(result.model);
+      expect(changed(before, result.model, 2)).toEqual([]);
+      before = result.model;
+    }
+  });
+
   it("moves the mirrored twin along", () => {
     const model: LogoModel = { ...roundedSquare(), mirrorX: 500, pairs: [["ne", "nw"], ["se", "sw"], ["right", "left"], ["top", "top"], ["bottom", "bottom"]] };
     const result = editShape(model, "ne", { cx: 710, cy: 300, r: 130 });

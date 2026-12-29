@@ -1,4 +1,4 @@
-import { arcSpan, clamp, closestApproach, contactPoint, dist, intersect, nearestOnShape, segmentEnds, signedAngle, smoothGap, TAU, tangentAt } from "./geometry";
+import { arcSpan, clamp, closestApproach, contactPoint, dist, distanceToShape, intersect, nearestOnShape, segmentEnds, signedAngle, smoothGap, TAU, tangentAt } from "./geometry";
 import { relax, type PointPull, type Relation, type RelaxProblem, type ValuePull } from "./relax";
 import type { CircleShape, Evidence, LineShape, LogoModel, Loop, Pt, Shape, ShapePatch, SolveResult } from "./types";
 
@@ -160,6 +160,7 @@ function followJoints(model: LogoModel, shapes: Record<string, Shape>): { model:
     ...layer,
     loops: layer.loops.map((loop) => {
       const n = loop.segments.length;
+      if (loop.segments.every((s) => model.shapes[s.shape] === shapes[s.shape])) return loop;
       const joints = loop.joints.map((joint, i) => {
         const a = loop.segments[i];
         const b = loop.segments[(i + 1) % n];
@@ -223,14 +224,18 @@ function keepsDirection(before: Shape, after: Shape, dir: 1 | -1, was: ReturnTyp
   return span * after.r > 1e-6 && span < TAU - 1e-6;
 }
 
-/** Widest opening at any joint: distance from tangency, or from still crossing. */
-function worstGap(model: LogoModel): number {
-  let worst = 0;
+/**
+ * Widest opening at any joint: distance from tangency, or from still crossing.
+ * Joints that are as they were in `before` count with its gap.
+ */
+function worstGap(model: LogoModel, before?: Stage): number {
+  let worst = before?.gap ?? 0;
   eachJoint(model, (loop, i, j) => {
     const a = loop.segments[i];
     const b = loop.segments[j];
     if (a.shape === b.shape) return;
     const [sa, sb] = [model.shapes[a.shape], model.shapes[b.shape]];
+    if (before && sa === before.model.shapes[a.shape] && sb === before.model.shapes[b.shape]) return;
     let gap = 0;
     if (loop.joints[i].kind === "smooth") gap = Math.abs(smoothGap(sa, a.dir, sb, b.dir));
     else if (intersect(sa, sb).length === 0) {
@@ -263,7 +268,8 @@ interface Task {
   free: Record<string, Freedom>;
   /** Resistance of a free shape to leaving its original place. */
   weight?: (id: string) => number;
-  radiusStiffness: number;
+  /** How much more its radius resists. */
+  stiffness?: (id: string) => number;
   points?: Record<string, PointPull[]>;
   centers?: Record<string, Partial<Pt>>;
 }
@@ -290,7 +296,7 @@ function fused(r: Relation, shapes: Record<string, Shape>, free: Record<string, 
 }
 
 /** Give some shapes new values and let the free ones close every joint again. */
-function advance(task: Task, current: LogoModel, set: Record<string, Shape>): Stage {
+function advance(task: Task, current: LogoModel, set: Record<string, Shape>, before?: Stage): Stage {
   const { origin, relations, points, centers } = task;
   const shapes = { ...current.shapes, ...set };
   const values: Record<string, ValuePull[]> = {};
@@ -300,7 +306,7 @@ function advance(task: Task, current: LogoModel, set: Record<string, Shape>): St
     involved.add(id);
     // With outline points to follow, the original values only settle what the points leave open.
     const w = (task.weight?.(id) ?? 1) * (points?.[id] ? 1e-4 : 1);
-    const pull: ValuePull = { value: origin.shapes[id], a: w, b: w, c: w * task.radiusStiffness };
+    const pull: ValuePull = { value: origin.shapes[id], a: w, b: w, c: w * (task.stiffness?.(id) ?? RADIUS_STIFFNESS) };
     const centre = centers?.[id];
     if (centre && pull.value.kind === "circle") {
       // Strong enough to win against everything but tangency.
@@ -326,7 +332,7 @@ function advance(task: Task, current: LogoModel, set: Record<string, Shape>): St
   });
   Object.assign(shapes, solved.shapes);
   const followed = followJoints(current, shapes);
-  const gap = worstGap(followed.model);
+  const gap = worstGap(followed.model, before);
   return { model: followed.model, gap, ok: followed.ok && gap < OPEN && sane(shapes) };
 }
 
@@ -390,7 +396,7 @@ export function solveModel(model: LogoModel, options: SolveOptions = {}): SolveR
       const line = origin.shapes[id].kind === "line";
       free[id] = line ? [plan.lines && !steady?.has(id), plan.lines, false] : [true, true, plan.radii && held[id] === undefined];
     }
-    const task: Task = { ...base, free, radiusStiffness: RADIUS_STIFFNESS };
+    const task: Task = { ...base, free };
     // Held radii are approached in stages, so that no edge can jump over its neighbour unnoticed.
     const few = clamp(Math.ceil(far / 30), 1, 8);
     for (const stages of far > 0 ? [few, few * 3] : [1]) {
@@ -416,10 +422,19 @@ export function solveModel(model: LogoModel, options: SolveOptions = {}): SolveR
 /* Editing                                                             */
 /* ------------------------------------------------------------------ */
 
-/** Artboard units an edit may travel between two solves. */
-const STRIDE = 45;
-/** Halvings that find out how far a plan carries. */
-const CREEP = 5;
+/** Artboard units an edit travels between two solves. */
+const STRIDE = 8;
+/** The shortest stride, for finding out how far the outline can go. */
+const SHORTEST = 1 / 32;
+/**
+ * How many times faster than the edited shape the outline moves. Up to EASY the
+ * nearest shapes manage alone. From there on more of them loosen, up to HASTY,
+ * where they are as loose as they get. Anything faster is a leap.
+ */
+const EASY = 3;
+const HASTY = 6;
+/** Solves an edit may take before it counts as stuck, so that a drag never stalls. */
+const PATIENCE = 400;
 
 /** Shape ids grouped by how many smooth joints they are away from the start. */
 function rings(relations: Relation[], start: Iterable<string>): string[][] {
@@ -456,8 +471,33 @@ function readPatch(shape: Shape, patch: ShapePatch): { goal: Shape; open: Freedo
   return { goal: { ...shape, angle: angle ?? shape.angle, offset: offset ?? shape.offset }, open: [false, offset === undefined, false] };
 }
 
+export interface Course {
+  model: LogoModel;
+  /** Artboard units still to go where the outline could not follow any further. 0 when it reached the goal. */
+  left: number;
+  /** Largest remaining gap at any joint. */
+  gap: number;
+}
+
+/** Which shapes give way: centres and lines up to `reach` joints away, radii up to `radii` joints away. */
+interface Level {
+  reach: number;
+  radii: number;
+}
+
+/** Every level frees what the one before it does and a little more. Radii give way last. */
+function levelsOf(rings: number, slides: boolean): Level[] {
+  const levels: Level[] = slides || rings === 0 ? [{ reach: 0, radii: 0 }] : [];
+  if (rings === 0) return levels;
+  for (const reach of [1, 2, 3, 5]) if (reach === 1 || reach <= rings) levels.push({ reach, radii: 0 });
+  const { reach } = levels[levels.length - 1];
+  for (const radii of [1, 2, 4]) if (radii === 1 || radii <= rings) levels.push({ reach, radii });
+  return levels;
+}
+
 /**
- * Set some of one shape's values and let its neighbours absorb the change.
+ * Set some of one shape's values and let its neighbours absorb the change,
+ * going as far as the outline allows.
  *
  * The change is kept as local as geometry allows. First only the next shapes
  * along the outline adapt, with their radii held; then shapes further away;
@@ -465,10 +505,19 @@ function readPatch(shape: Shape, patch: ShapePatch): { goal: Shape; open: Freedo
  * that a patch with only a radius lets the circle's centre slide along with its
  * tangent neighbours, and one with only an angle turns a line about the middle
  * of its visible stretch.
+ *
+ * Goals next to each other must get outlines next to each other, or the drawing
+ * jumps about while it is dragged. So the way to the goal is walked in strides
+ * that do not depend on where the goal is, each solved from where the last one
+ * ended. And as neighbours that adapt alone tend to end like a ball pushed into
+ * a wedge, moving ever faster until they fail, the shapes beyond them loosen
+ * little by little as the outline gains speed.
+ *
+ * `holds` may refuse a stride for reasons of its own.
  */
-export function editShape(model: LogoModel, id: string, patch: ShapePatch): SolveResult {
+export function followEdit(model: LogoModel, id: string, patch: ShapePatch, holds: (before: LogoModel, after: LogoModel) => boolean = () => true): Course {
   const shape = model.shapes[id];
-  const failed: SolveResult = { model, ok: false, gap: Infinity };
+  const failed: Course = { model, left: Infinity, gap: Infinity };
   const read = shape && readPatch(shape, patch);
   if (!read || !sane(model.shapes)) return failed;
   const origin: LogoModel = { ...model, shapes: enforceMirror(model.shapes, model, new Set([id])) };
@@ -486,59 +535,130 @@ export function editShape(model: LogoModel, id: string, patch: ShapePatch): Solv
   const edited = new Set([id, ...twins]);
   const relations = jointRelations(origin);
   const around = rings(relations, edited);
+  const levels = levelsOf(around.length, read.open.some(Boolean));
+  /** Smooth joints between a shape and the nearest one that adapts first. -1 for the edited shapes. */
   const distance = new Map<string, number>();
+  edited.forEach((other) => distance.set(other, -1));
   around.forEach((ring, d) => ring.forEach((other) => distance.set(other, d)));
 
-  const slides = read.open.some(Boolean);
-  const plans: { reach: number; radii: boolean }[] = slides ? [{ reach: 0, radii: false }] : [];
-  for (const reach of [1, 2, 3, 5]) if (reach === 1 || reach <= around.length) plans.push({ reach, radii: false });
-  for (const reach of [1, 2, 4]) if (reach === 1 || reach <= around.length) plans.push({ reach, radii: true });
-
-  const span = spans[id]?.half ?? 100;
-  const stages = clamp(Math.ceil(travel(from, goals[id], span) / STRIDE), 1, 12);
-  let plan = 0;
-  let current = origin;
+  const length = travel(from, goals[id], spans[id]?.half ?? 100);
+  let current: Stage = { model: origin, ok: true, gap: worstGap(origin) };
   let done = 0;
-  // What shapes would rather be. A new plan carries on from where the last one had to stop, so that nothing jumps.
-  let rest = origin;
-  const attempt = (t: number): Stage => {
-    const { reach, radii } = plans[plan];
+  let stride = STRIDE;
+  let solves = 0;
+
+  /** One stride, to `to` units from the start, with the shapes of level `k` free. Those it frees first resist `grip` times as much as usual. */
+  const attempt = (to: number, k: number, grip: number, start: Record<string, Shape> = {}): (Stage & { moved: number }) | null => {
+    solves++;
+    const now = current.model;
+    const level = levels[k];
+    const inner = levels[k - 1] ?? { reach: 0, radii: 0 };
     const free: Record<string, Freedom> = {};
-    for (const other of edited) free[other] = read.open;
-    for (const ring of around.slice(0, reach)) for (const other of ring) free[other] = [true, true, radii];
-    const set: Record<string, Shape> = {};
-    for (const other of edited) set[other] = step(origin.shapes[other], goals[other], current.shapes[other], read.open, t);
-    // Far shapes resist much more, so involving them hardly shows when it is not needed.
-    const weight = (other: string) => 100 ** (distance.get(other) ?? 0);
-    return advance({ origin: rest, relations, spans, free, weight, radiusStiffness: RADIUS_STIFFNESS }, current, set);
-  };
-  let stage: Stage = { ...failed };
-  for (let k = 1; k <= stages; k++) {
-    stage = attempt(k / stages);
-    while (!stage.ok && plan < plans.length - 1) {
-      let reach = k / stages;
-      for (let i = 0; i < CREEP; i++) {
-        const t = (done + reach) / 2;
-        const next = attempt(t);
-        if (next.ok) {
-          current = next.model;
-          done = t;
-        } else reach = t;
-      }
-      rest = current;
-      plan++;
-      stage = attempt(k / stages);
+    const set = { ...start };
+    for (const [other, d] of distance) {
+      if (d < 0) {
+        free[other] = read.open;
+        set[other] = step(origin.shapes[other], goals[other], start[other] ?? now.shapes[other], read.open, to / length);
+      } else if (d < level.reach) free[other] = [true, true, d < level.radii];
     }
-    if (!stage.ok) return stage;
-    current = stage.model;
-    done = k / stages;
+    const loosened = (d: number, before: number) => (d >= before ? grip : 1);
+    const next = advance(
+      {
+        origin: now,
+        relations,
+        spans,
+        free,
+        // Far shapes resist much more, so involving them hardly shows when it is not needed.
+        weight: (other) => 100 ** Math.max(0, distance.get(other)!) * loosened(distance.get(other)!, inner.reach),
+        stiffness: (other) => RADIUS_STIFFNESS * loosened(distance.get(other)!, inner.radii),
+      },
+      now,
+      set,
+      current,
+    );
+    return next.ok && holds(now, next.model) ? { ...next, moved: displacement(now, next.model) } : null;
+  };
+
+  /** The most local way to make a stride at an easy pace, or else the calmest there is. */
+  const settle = (to: number) => {
+    let best: { stage: NonNullable<ReturnType<typeof attempt>>; k: number; grip: number } | null = null;
+    let least = HASTY;
+    let grip = 1;
+    for (let k = 0; k < levels.length && least > EASY; k++) {
+      const stage = attempt(to, k, grip);
+      const pace = stage ? stage.moved / (to - done) : Infinity;
+      if (stage && pace <= least) {
+        best = { stage, k, grip };
+        least = pace;
+      }
+      grip = pace < HASTY ? (HASTY - EASY) / (pace - EASY) : 1;
+    }
+    return best;
+  };
+
+  while (length - done > 1e-6 && solves < PATIENCE) {
+    const to = done + stride;
+    // The whole stride decides which shapes adapt even when the goal is nearer, or that would depend on the goal.
+    const whole = settle(to);
+    let next = whole?.stage ?? null;
+    if (whole && to > length) {
+      // Near a tight spot the solution is easier to find from the far side.
+      next = attempt(length, whole.k, whole.grip, changes(current.model.shapes, whole.stage.model.shapes));
+      if (next && next.moved > whole.stage.moved + 0.01) next = null;
+    }
+    if (next) {
+      current = next;
+      done = to;
+      if (done % STRIDE === 0) stride = STRIDE;
+    } else if ((stride === STRIDE && !settle(done + SHORTEST)) || stride <= SHORTEST) break;
+    else stride /= 2;
   }
-  return stage;
+  const left = length - done;
+  return { model: current.model, left: left > 1e-6 ? left : 0, gap: current.gap };
+}
+
+/** `followEdit` for an edit that only counts when it can be done in full. */
+export function editShape(model: LogoModel, id: string, patch: ShapePatch): SolveResult {
+  const course = followEdit(model, id, patch);
+  return { model: course.model, ok: course.left === 0, gap: course.gap };
+}
+
+/**
+ * How far the edges of the outline moved sideways. Where a corner went is left
+ * out: two edges that meet at a small angle send it far whoever gives way.
+ */
+function displacement(before: LogoModel, after: LogoModel): number {
+  let most = 0;
+  for (const layer of after.layers) {
+    for (const loop of layer.loops) {
+      loop.segments.forEach((segment, i) => {
+        const [was, now] = [before.shapes[segment.shape], after.shapes[segment.shape]];
+        if (was === now) return;
+        const ends = segmentEnds(loop, i);
+        if (now.kind === "line") {
+          if (ends) most = Math.max(most, distanceToShape(was, ends.from), distanceToShape(was, ends.to));
+          return;
+        }
+        const start = ends ? Math.atan2(ends.from.y - now.cy, ends.from.x - now.cx) : 0;
+        const span = ends ? arcSpan(now, segment.dir, ends.from, ends.to) : TAU;
+        for (let k = 0; k <= 4; k++) {
+          const a = start + (segment.dir * span * k) / 4;
+          most = Math.max(most, distanceToShape(was, { x: now.cx + now.r * Math.cos(a), y: now.cy + now.r * Math.sin(a) }));
+        }
+      });
+    }
+  }
+  return most;
+}
+
+/** The shapes of `after` that are not those of `before`. */
+function changes(before: Record<string, Shape>, after: Record<string, Shape>): Record<string, Shape> {
+  return Object.fromEntries(Object.entries(after).filter(([id, shape]) => before[id] !== shape));
 }
 
 /** The edited shape part-way to its goal; values it is free to choose carry on from the current state. */
 function step(from: Shape, goal: Shape, now: Shape, open: Freedom, t: number): Shape {
-  const mix = (a: number, b: number) => (t >= 1 ? b : a + (b - a) * t);
+  const mix = (a: number, b: number) => (t === 1 ? b : a + (b - a) * t);
   if (from.kind === "circle" && goal.kind === "circle" && now.kind === "circle") {
     return {
       ...from,
@@ -549,7 +669,7 @@ function step(from: Shape, goal: Shape, now: Shape, open: Freedom, t: number): S
   }
   if (from.kind === "line" && goal.kind === "line") {
     const turn = signedAngle(goal.angle - from.angle);
-    return { ...from, angle: t >= 1 ? goal.angle : from.angle + turn * t, offset: mix(from.offset, goal.offset) };
+    return { ...from, angle: t === 1 ? goal.angle : from.angle + turn * t, offset: mix(from.offset, goal.offset) };
   }
   return goal;
 }

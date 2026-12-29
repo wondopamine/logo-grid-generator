@@ -9,6 +9,17 @@
 @import "shadcn/tailwind.css";
 
 @custom-variant dark (&:is(.dark *));
+/* Settings below the drawing. On a low screen they stay beside it, or there would be no drawing left to see. */
+@custom-variant sheet {
+  @media (max-width: 899px) and (min-height: 501px) {
+    @slot;
+  }
+}
+@custom-variant beside {
+  @media (min-width: 900px), (max-height: 500px) {
+    @slot;
+  }
+}
 
 @theme inline {
   --color-background: var(--background);
@@ -145,4 +156,74 @@
 ::selection {
   background: var(--lime-9);
   color: var(--lime-1);
+}
+
+/* A slider whose track is filled up to its knob. `--filled` is set from its value. */
+@layer components {
+  .range {
+    --knob: 14px;
+    --reached: calc(var(--knob) / 2 + var(--filled) * (100% - var(--knob)));
+    display: block;
+    width: 100%;
+    height: 24px;
+    margin: 0;
+    background: linear-gradient(to right, var(--lime-9) var(--reached), var(--slate-6) var(--reached)) center / 100% 4px no-repeat;
+    border-radius: 4px;
+    outline: none;
+    cursor: pointer;
+    appearance: none;
+  }
+  .range:disabled {
+    cursor: default;
+  }
+  .range::-webkit-slider-runnable-track {
+    height: 24px;
+    background: none;
+  }
+  .range::-moz-range-track {
+    background: none;
+  }
+  .range::-webkit-slider-thumb {
+    width: var(--knob);
+    height: var(--knob);
+    margin-top: calc(12px - var(--knob) / 2);
+    border: 1px solid var(--slate-8);
+    border-radius: 50%;
+    background: #fff;
+    appearance: none;
+  }
+  .range::-moz-range-thumb {
+    box-sizing: border-box;
+    width: var(--knob);
+    height: var(--knob);
+    border: 1px solid var(--slate-8);
+    border-radius: 50%;
+    background: #fff;
+  }
+  .range:enabled:hover::-webkit-slider-thumb,
+  .range:enabled:active::-webkit-slider-thumb {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--lime-9) 35%, transparent);
+  }
+  .range:enabled:hover::-moz-range-thumb,
+  .range:enabled:active::-moz-range-thumb {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--lime-9) 35%, transparent);
+  }
+  [data-keyboard] .range:focus::-webkit-slider-thumb {
+    box-shadow: 0 0 0 3px var(--slate-2), 0 0 0 5px var(--lime-9);
+  }
+  [data-keyboard] .range:focus::-moz-range-thumb {
+    box-shadow: 0 0 0 3px var(--slate-2), 0 0 0 5px var(--lime-9);
+  }
+  @media (max-width: 899px) {
+    .range {
+      --knob: 20px;
+      height: 32px;
+    }
+    .range::-webkit-slider-runnable-track {
+      height: 32px;
+    }
+    .range::-webkit-slider-thumb {
+      margin-top: 6px;
+    }
+  }
 }

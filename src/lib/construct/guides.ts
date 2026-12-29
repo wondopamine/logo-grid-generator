@@ -1,7 +1,8 @@
 import { clamp, dist, lineNormal, signedAngle } from "./geometry";
-import { inkMap, placeLabels, type LabelRequest } from "./guide-labels";
+import { inkMap, placeLabels, type LabelObstacles, type LabelRequest } from "./guide-labels";
 import { LEADER_SUFFIX, MAJOR_SUFFIX } from "./guide-style";
 import { modelBounds, num, shapeLengths } from "./path";
+import { goldenPower, ON_SCALE } from "./scale";
 import {
   ARTBOARD,
   ARTWORK_SIZE,
@@ -49,6 +50,8 @@ export interface GuideInput {
   report: ProportionReport;
   /** Where the centre axes cross. The middle of the artwork when left out. */
   centre?: Pt;
+  /** What was drawn just before. Labels keep their places in it instead of hopping about during a drag. */
+  previous?: readonly GuideItem[];
 }
 
 /** Circles flatter than this read as slightly bent lines and only add noise. */
@@ -242,6 +245,15 @@ function goldenCuts(rect: Box): GoldenCut[] {
   return cuts;
 }
 
+/**
+ * Radius of the largest golden ring: half the artwork, or on a golden scale the
+ * largest of its steps that fits in there, so that the rings meet the logo's own circles.
+ */
+function outerRing(half: number, { system }: ProportionOptions, { unit }: ProportionReport): number {
+  if (system !== "golden" || !(unit > 0)) return half;
+  return unit * PHI ** Math.floor(goldenPower(half * (1 + ON_SCALE), unit));
+}
+
 /* ------------------------------------------------------------------ */
 
 /** Minor and major lines of a square grid through the artboard's centre, as one path each. */
@@ -270,7 +282,8 @@ const sides = ({ x, y, width, height }: Box): Box[] => [
 ];
 
 /** Everything drawn over the logo, in paint order. The canvas and the exporter both render this list. */
-export function buildGuides({ model, settings, custom, outlines = [], hidden, proportions, report, centre: crossing }: GuideInput): GuideItem[] {
+export function buildGuides(input: GuideInput): GuideItem[] {
+  const { model, settings, custom, outlines = [], hidden, proportions, report, centre: crossing, previous } = input;
   const items: GuideItem[] = [];
   const bounds = modelBounds(model);
   const empty = bounds.width <= 0 && bounds.height <= 0;
@@ -338,8 +351,8 @@ export function buildGuides({ model, settings, custom, outlines = [], hidden, pr
 
   const phi: GuideCircle[] = [];
   if (settings.phiCircles && !empty) {
-    const half = Math.max(bounds.width, bounds.height) / 2;
-    for (let k = 0; k < PHI_STEPS; k++) phi.push({ id: `phi:${k}`, cx: centre.x, cy: centre.y, r: half / PHI ** k });
+    const outer = outerRing(Math.max(bounds.width, bounds.height) / 2, proportions, report);
+    for (let k = 0; k < PHI_STEPS; k++) phi.push({ id: `phi:${k}`, cx: centre.x, cy: centre.y, r: outer / PHI ** k });
   }
   for (const { id, cx, cy, r } of phi) items.push({ type: "circle", key: id, role: "phi", cx, cy, r });
 
@@ -403,7 +416,7 @@ export function buildGuides({ model, settings, custom, outlines = [], hidden, pr
       text: report.labels[circle.id] ?? `R ${Math.round(circle.r)}`,
       circle,
     }));
-    const labels = placeLabels(requests, {
+    const obstacles: LabelObstacles = {
       circles: [...drawn, ...phi],
       lines: straights.map(({ shape }) => ({ nx: Math.cos(shape.angle), ny: Math.sin(shape.angle), offset: shape.offset })),
       bars: settings.goldenRect && !empty ? [...sides(frame), ...cuts.map((c) => c.cut)] : [],
@@ -413,7 +426,8 @@ export function buildGuides({ model, settings, custom, outlines = [], hidden, pr
       points: settings.centers ? crosses.map((c) => ({ x: c.cx, y: c.cy })) : [],
       covered: inkMap(model),
       centre,
-    });
+    };
+    const labels = placeLabels(requests, obstacles, previous);
     for (const { key, shapeId, leader } of labels) {
       if (!leader) continue;
       const { from, to } = leader;

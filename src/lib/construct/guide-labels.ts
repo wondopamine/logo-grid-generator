@@ -2,7 +2,7 @@
 import { clamp } from "./geometry";
 import { LABEL_SIZE } from "./guide-style";
 import { sampleLoop } from "./path";
-import { ARTBOARD, type Box, type GuideCircle, type LogoModel, type Pt } from "./types";
+import { ARTBOARD, type Box, type GuideCircle, type GuideItem, type LogoModel, type Pt } from "./types";
 
 export interface LabelRequest {
   key: string;
@@ -40,6 +40,15 @@ const MARGIN = 6;
 const LEADER = 22;
 const STEP = Math.PI / 12;
 
+/** Clearance at which a line begins to disturb a label. */
+const CLEAR = 2;
+/** The same for a label that is already there: a line has to run into it. */
+const HELD = -1;
+/** A label that has to move looks for more room, or what pushed it away would soon do so again. */
+const ROOMY = 12;
+/** What a move has to gain, on the scale of `clutter`: one end of the label comes off the logo. */
+const WORTH = 3;
+
 /** Monospace metrics. Digits stand on the baseline; a phi reaches below it. */
 function textSize(text: string): { width: number; ascent: number; descent: number } {
   return {
@@ -75,87 +84,184 @@ const SPOTS = [
   { reach: LEADER, inside: false, cost: 3.5 },
 ];
 
-/** How badly a label box (centre `m`, half size `half`) is disturbed by what is already drawn. */
-function clutter(box: Box, m: Pt, half: Pt, own: GuideCircle, obstacles: LabelObstacles): number {
+/** A place next to a circle. It goes along when the circle moves or grows. */
+interface Spot {
+  /** Direction from the circle's centre. */
+  ux: number;
+  uy: number;
+  reach: number;
+  inside: boolean;
+  anchor: PlacedLabel["anchor"];
+}
+
+interface Seat {
+  spot: Spot;
+  middle: Pt;
+  box: Box;
+}
+
+/** The label at a spot, or null when it would leave the artboard. */
+function seatAt({ circle, text }: LabelRequest, spot: Spot): Seat | null {
+  const { ux, uy, reach, inside } = spot;
+  const { width, ascent, descent } = textSize(text);
+  const half = { x: width / 2, y: (ascent + descent) / 2 };
+  const d = circle.r + (inside ? -1 : 1) * (reach + (Math.abs(ux) * half.x + Math.abs(uy) * half.y));
+  if (d < 0) return null;
+  const middle = { x: circle.cx + ux * d, y: circle.cy + uy * d };
+  const box = { x: middle.x - half.x, y: middle.y - half.y, width, height: ascent + descent };
+  if (box.x < MARGIN || box.x + box.width > ARTBOARD - MARGIN) return null;
+  if (box.y < MARGIN || box.y + box.height > ARTBOARD - MARGIN) return null;
+  return { spot, middle, box };
+}
+
+function labelAt(request: LabelRequest, { spot: { ux, uy, reach, anchor }, middle, box }: Seat): PlacedLabel {
+  const { circle, text } = request;
+  const on = (distance: number) => ({ x: circle.cx + ux * distance, y: circle.cy + uy * distance });
+  return {
+    ...request,
+    x: anchor === "start" ? box.x : anchor === "end" ? box.x + box.width : middle.x,
+    y: box.y + textSize(text).ascent,
+    anchor,
+    box,
+    leader: reach > GAP ? { from: on(circle.r), to: on(circle.r + reach - 3) } : undefined,
+  };
+}
+
+/** How badly a label is disturbed by what is already drawn. `gap` is how near a line may come; below zero it has to run into the label. */
+function clutter({ middle: m, box }: Seat, own: GuideCircle, obstacles: LabelObstacles, gap: number): number {
   const { covered, circles, lines, bars, arcs, points } = obstacles;
+  const half = { x: box.width / 2, y: box.height / 2 };
+  const inset = CLEAR - gap;
   let cost = 0;
   if (covered(m.x, m.y)) cost += 4;
-  if (covered(box.x, m.y)) cost += 3;
-  if (covered(box.x + box.width, m.y)) cost += 3;
-  for (const c of circles) if (c.id !== own.id && outlineCrosses(c, box, 2)) cost += 6;
+  if (covered(box.x + inset, m.y)) cost += 3;
+  if (covered(box.x + box.width - inset, m.y)) cost += 3;
+  for (const c of circles) if (c.id !== own.id && outlineCrosses(c, box, gap)) cost += 6;
   for (const l of lines) {
     const off = Math.abs(l.nx * m.x + l.ny * m.y - l.offset);
-    if (off <= Math.abs(l.nx) * half.x + Math.abs(l.ny) * half.y + 2) cost += 5;
+    if (off <= Math.abs(l.nx) * half.x + Math.abs(l.ny) * half.y + gap) cost += 5;
   }
-  for (const bar of bars) if (boxesOverlap(box, bar, 2)) cost += 5;
-  for (const { circle, square } of arcs) if (boxesOverlap(box, square) && outlineCrosses(circle, box, 2)) cost += 6;
+  for (const bar of bars) if (boxesOverlap(box, bar, gap)) cost += 5;
+  for (const { circle, square } of arcs) if (boxesOverlap(box, square) && outlineCrosses(circle, box, gap)) cost += 6;
+  const near = gap + 4;
   for (const p of points) {
-    if (Math.abs(p.x - m.x) < half.x + 6 && Math.abs(p.y - m.y) < half.y + 6) cost += 5;
+    if (Math.abs(p.x - m.x) < half.x + near && Math.abs(p.y - m.y) < half.y + near) cost += 5;
   }
   return cost;
 }
 
-/**
- * Greedy, in the order given. Every cost is either a yes/no obstacle or grows
- * slowly with the distance from the preferred angle, so labels hold still (or
- * glide) while a circle is being dragged instead of hopping around.
- */
-export function placeLabels(requests: LabelRequest[], obstacles: LabelObstacles): PlacedLabel[] {
-  const placed: PlacedLabel[] = [];
-  for (const request of requests) {
-    const { circle, text } = request;
-    const { width, ascent, descent } = textSize(text);
-    const half = { x: width / 2, y: (ascent + descent) / 2 };
-    // Lean outwards. A circle sitting on the centre has no outwards, so it eases over to the upper right.
-    const dx = circle.cx - obstacles.centre.x;
-    const dy = circle.cy - obstacles.centre.y;
-    const ease = 0.3 * Math.max(0, circle.r - 2.5 * Math.hypot(dx, dy)) + 1e-6;
-    const lean = Math.atan2(dy - ease, dx + ease);
-    // Turning upwards first keeps the labels of a mirrored pair mirrored too.
-    const up = Math.cos(lean) < 0 ? 1 : -1;
-    // Large circles need finer steps or every candidate may miss the artboard.
-    const step = clamp(60 / circle.r, STEP / 6, STEP);
-    let best: PlacedLabel | null = null;
-    let bestCost = Infinity;
+/** The best place for a label that keeps away from the boxes in `taken`. */
+function findSeat(request: LabelRequest, obstacles: LabelObstacles, taken: Box[], gap: number): Seat | null {
+  const { circle } = request;
+  // Lean outwards. A circle sitting on the centre has no outwards, so it eases over to the upper right.
+  const dx = circle.cx - obstacles.centre.x;
+  const dy = circle.cy - obstacles.centre.y;
+  const ease = 0.3 * Math.max(0, circle.r - 2.5 * Math.hypot(dx, dy)) + 1e-6;
+  const lean = Math.atan2(dy - ease, dx + ease);
+  // Turning upwards first keeps the labels of a mirrored pair mirrored too.
+  const up = Math.cos(lean) < 0 ? 1 : -1;
+  // Large circles need finer steps or every candidate may miss the artboard.
+  const step = clamp(60 / circle.r, STEP / 6, STEP);
+  let best: Seat | null = null;
+  let bestCost = Infinity;
 
-    for (let i = 0; i <= 2 * Math.floor(Math.PI / step); i++) {
-      // One step away on either side of the preferred angle, then two, and so on.
-      const turn = Math.ceil(i / 2) * (i % 2 ? up : -up) * step;
-      const turnCost = (Math.abs(turn) / STEP) * 0.25 + (i % 2 ? 0 : 0.01);
-      if (turnCost >= bestCost) break;
-      const ux = Math.cos(lean + turn);
-      const uy = Math.sin(lean + turn);
-      const extent = Math.abs(ux) * half.x + Math.abs(uy) * half.y;
+  for (let i = 0; i <= 2 * Math.floor(Math.PI / step); i++) {
+    // One step away on either side of the preferred angle, then two, and so on.
+    const turn = Math.ceil(i / 2) * (i % 2 ? up : -up) * step;
+    const turnCost = (Math.abs(turn) / STEP) * 0.25 + (i % 2 ? 0 : 0.01);
+    if (turnCost >= bestCost) break;
+    const ux = Math.cos(lean + turn);
+    const uy = Math.sin(lean + turn);
 
-      for (const { reach, inside, cost: spotCost } of SPOTS) {
-        const base = turnCost + spotCost;
-        const d = circle.r + (inside ? -1 : 1) * (reach + extent);
-        if (base >= bestCost || d < 0) continue;
-        const m = { x: circle.cx + ux * d, y: circle.cy + uy * d };
-        const box = { x: m.x - half.x, y: m.y - half.y, width, height: ascent + descent };
-        if (box.x < MARGIN || box.x + box.width > ARTBOARD - MARGIN) continue;
-        if (box.y < MARGIN || box.y + box.height > ARTBOARD - MARGIN) continue;
-        if (placed.some((other) => boxesOverlap(box, other.box, GAP))) continue;
-        const cost = base + clutter(box, m, half, circle, obstacles);
-        if (cost >= bestCost) continue;
-
-        const side = inside ? -ux : ux;
-        const anchor = side > 0.5 ? "start" : side < -0.5 ? "end" : "middle";
-        const on = (distance: number) => ({ x: circle.cx + ux * distance, y: circle.cy + uy * distance });
-        bestCost = cost;
-        best = {
-          ...request,
-          x: anchor === "start" ? box.x : anchor === "end" ? box.x + box.width : m.x,
-          y: box.y + ascent,
-          anchor,
-          box,
-          leader: reach > GAP ? { from: on(circle.r), to: on(circle.r + reach - 3) } : undefined,
-        };
-      }
+    for (const { reach, inside, cost: spotCost } of SPOTS) {
+      const base = turnCost + spotCost;
+      if (base >= bestCost) continue;
+      const side = inside ? -ux : ux;
+      const seat = seatAt(request, { ux, uy, reach, inside, anchor: side > 0.5 ? "start" : side < -0.5 ? "end" : "middle" });
+      if (!seat || taken.some((other) => boxesOverlap(seat.box, other, GAP))) continue;
+      const cost = base + clutter(seat, circle, obstacles, gap);
+      if (cost >= bestCost) continue;
+      bestCost = cost;
+      best = seat;
     }
-    if (best) placed.push(best);
   }
-  return placed;
+  return best;
+}
+
+interface Remembered {
+  spot: Spot;
+  circle: GuideCircle;
+}
+
+/** Where the labels of an earlier drawing sat, by circle. */
+function spotsIn(items: readonly GuideItem[]): Map<string, Remembered> {
+  const circles = new Map<string, GuideCircle>();
+  const spots = new Map<string, Remembered>();
+  for (const item of items) if (item.type === "circle" && item.shapeId) circles.set(item.shapeId, { ...item, id: item.shapeId });
+  for (const item of items) {
+    if (item.type !== "text" || !item.shapeId) continue;
+    const circle = circles.get(item.shapeId);
+    if (!circle) continue;
+    const box = labelBox(item.x, item.y, item.text, item.anchor);
+    const dx = box.x + box.width / 2 - circle.cx;
+    const dy = box.y + box.height / 2 - circle.cy;
+    const d = Math.hypot(dx, dy) || 1;
+    const [ux, uy] = [dx / d, dy / d];
+    const extent = (Math.abs(ux) * box.width + Math.abs(uy) * box.height) / 2;
+    const reach = Math.abs(d - circle.r) - extent > (GAP + LEADER) / 2 ? LEADER : GAP;
+    spots.set(circle.id, { circle, spot: { ux, uy, reach, inside: d < circle.r, anchor: item.anchor } });
+  }
+  return spots;
+}
+
+/**
+ * Greedy, in the order given. The best spot depends on yes/no obstacles, so the
+ * slightest change can put it on the other side of the circle. A label found in
+ * `previous`, the drawing shown just before, therefore keeps its place on its
+ * circle until something runs into it, and only then looks for the best spot.
+ */
+export function placeLabels(requests: LabelRequest[], obstacles: LabelObstacles, previous: readonly GuideItem[] = []): PlacedLabel[] {
+  const before = spotsIn(previous);
+  const placed = new Map<LabelRequest, Seat>();
+  const taken: Box[] = [];
+  const settle = (request: LabelRequest, seat: Seat) => {
+    placed.set(request, seat);
+    taken.push(seat.box);
+  };
+  const isFree = ({ box }: Seat) => !taken.some((other) => boxesOverlap(box, other, CLEAR));
+
+  // A circle that stands still keeps its label ahead of one on the move, and both ahead of a new one.
+  const rank = ({ circle: { id, cx, cy, r } }: LabelRequest) => {
+    const was = before.get(id)?.circle;
+    if (!was) return 2;
+    return Math.hypot(cx - was.cx, cy - was.cy) + Math.abs(r - was.r) < 0.5 ? 0 : 1;
+  };
+  const waiting: { request: LabelRequest; old: Seat | null; mess: number }[] = [];
+  for (const request of [...requests].sort((a, b) => rank(a) - rank(b))) {
+    const spot = before.get(request.circle.id)?.spot;
+    const seat = spot ? seatAt(request, spot) : null;
+    const old = seat && isFree(seat) ? seat : null;
+    const mess = old ? clutter(old, request.circle, obstacles, HELD) : 0;
+    if (old && mess === 0) settle(request, old);
+    else waiting.push({ request, old, mess });
+  }
+  waiting.forEach(({ request, old, mess }, i) => {
+    // The others may yet have to stay where they are, so their places are not up for grabs.
+    const reserved = waiting.slice(i + 1).flatMap((w) => (w.old ? [w.old.box] : []));
+    const messAt = (seat: Seat) => clutter(seat, request.circle, obstacles, CLEAR);
+    let seat = findSeat(request, obstacles, [...taken, ...reserved], CLEAR);
+    if (!seat && reserved.length > 0) seat = findSeat(request, obstacles, taken, CLEAR);
+    if (old && isFree(old) && (!seat || mess - messAt(seat) < WORTH)) seat = old;
+    else if (seat && before.size > 0) {
+      const roomy = findSeat(request, obstacles, [...taken, ...reserved], ROOMY);
+      if (roomy && messAt(roomy) <= messAt(seat)) seat = roomy;
+    }
+    if (seat) settle(request, seat);
+  });
+  return requests.flatMap((request) => {
+    const seat = placed.get(request);
+    return seat ? [labelAt(request, seat)] : [];
+  });
 }
 
 const CELL = 10;
