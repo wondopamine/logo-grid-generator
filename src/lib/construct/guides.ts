@@ -39,12 +39,16 @@ export const DEFAULT_GUIDES: GuideSettings = {
 export interface GuideInput {
   model: LogoModel;
   settings: GuideSettings;
-  /** Circles the user added by hand. */
+  /** Circles the user added by hand. Always drawn whole, whatever part of them the logo uses. */
   custom: GuideCircle[];
+  /** Added shapes that are not circles, as path data. */
+  outlines?: { id: string; d: string }[];
   /** Shapes the user has switched off in the list. */
   hidden: ReadonlySet<string>;
   proportions: ProportionOptions;
   report: ProportionReport;
+  /** Where the centre axes cross. The middle of the artwork when left out. */
+  centre?: Pt;
 }
 
 /** Circles flatter than this read as slightly bent lines and only add noise. */
@@ -266,15 +270,17 @@ const sides = ({ x, y, width, height }: Box): Box[] => [
 ];
 
 /** Everything drawn over the logo, in paint order. The canvas and the exporter both render this list. */
-export function buildGuides({ model, settings, custom, hidden, proportions, report }: GuideInput): GuideItem[] {
+export function buildGuides({ model, settings, custom, outlines = [], hidden, proportions, report, centre: crossing }: GuideInput): GuideItem[] {
   const items: GuideItem[] = [];
   const bounds = modelBounds(model);
   const empty = bounds.width <= 0 && bounds.height <= 0;
   const centre = empty
     ? { x: ARTBOARD / 2, y: ARTBOARD / 2 }
     : { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+  const middle = crossing ?? { x: model.mirrorX ?? centre.x, y: centre.y };
 
-  const shapes = Object.values(model.shapes);
+  const added = new Set(custom.map((c) => c.id));
+  const shapes = Object.values(model.shapes).filter((s) => !added.has(s.id));
   const lengths = shapeLengths(model);
   const circles = strongest(
     shapes.filter((s): s is CircleShape => s.kind === "circle" && s.r <= MAX_RADIUS && onArtboard(s)),
@@ -311,12 +317,12 @@ export function buildGuides({ model, settings, custom, hidden, proportions, repo
     addStraight("extent:bottom", "extent", horizontal(bounds.y + bounds.height));
   }
   if (settings.axes) {
-    addStraight("axis:vertical", "axis", vertical(model.mirrorX ?? centre.x));
-    addStraight("axis:horizontal", "axis", horizontal(centre.y));
+    addStraight("axis:vertical", "axis", vertical(middle.x));
+    addStraight("axis:horizontal", "axis", horizontal(middle.y));
   }
   if (settings.diagonals) {
-    addStraight("diagonal:down", "diagonal", through(centre, -Math.PI / 4));
-    addStraight("diagonal:up", "diagonal", through(centre, Math.PI / 4));
+    addStraight("diagonal:down", "diagonal", through(crossing ?? centre, -Math.PI / 4));
+    addStraight("diagonal:up", "diagonal", through(crossing ?? centre, Math.PI / 4));
   }
 
   if (settings.modules) {
@@ -353,6 +359,9 @@ export function buildGuides({ model, settings, custom, hidden, proportions, repo
   }
   for (const { id, cx, cy, r } of extra) {
     items.push({ type: "circle", key: `custom:${id}`, role: "custom", cx, cy, r, shapeId: id });
+  }
+  for (const { id, d } of outlines) {
+    if (!hidden.has(id)) items.push({ type: "path", key: `custom:${id}`, role: "custom", d });
   }
   if (settings.goldenSpiral && !empty) {
     const arcs = cuts.map(({ square: { width: r }, to }) => `A${num(r)} ${num(r)} 0 0 1 ${at(to)}`).join("");

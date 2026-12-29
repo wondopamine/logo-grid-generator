@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ringWithDot } from "./fixtures";
-import { useStudio } from "./store";
+import { modelBounds } from "./path";
+import { sceneOf } from "./scene";
+import { findCircle, useStudio } from "./store";
 import { blank, rasterize, sketch } from "./test-raster";
 import type { CircleShape, RasterImage } from "./types";
 
@@ -142,7 +144,7 @@ describe("added circles and hidden guides", () => {
     state().addCircle({ x: 400, y: 400 }, 90);
     const id = state().selection!;
     state().setShape(id, { r: 120 }, "Resize circle");
-    expect(state().drawing!.custom).toEqual([{ id, cx: 400, cy: 400, r: 120 }]);
+    expect(state().drawing!.custom).toEqual([{ id, op: "add", kind: "circle", cx: 400, cy: 400, r: 120 }]);
     state().removeShape(id);
     expect(state().drawing!.custom).toEqual([]);
     expect(state().selection).toBeNull();
@@ -165,6 +167,131 @@ describe("added circles and hidden guides", () => {
     state().addCircle({ x: 500, y: 500 }, before.r);
     const id = state().selection!;
     state().stepRadius(id, -1);
-    expect(state().drawing!.custom[0].r / before.r).toBeCloseTo(0.618, 2);
+    expect(findCircle(state().drawing!, id)!.r / before.r).toBeCloseTo(0.618, 2);
+  });
+});
+
+describe("designing on a blank grid", () => {
+  const logoOf = () => sceneOf(state().drawing!).model;
+  const area = () => {
+    const { width, height } = modelBounds(logoOf());
+    return [width, height].map((v) => Math.round(v * 100) / 100);
+  };
+
+  beforeEach(() => {
+    useStudio.setState(pristine, true);
+    state().openBlank();
+  });
+
+  it("starts empty with a scale to draw on, ready for the first circle", () => {
+    expect(state().tool).toBe("circle");
+    expect(logoOf().layers).toEqual([]);
+    expect(state().drawing!.run.report.unit).toBeGreaterThan(0);
+    expect(state().past).toHaveLength(0);
+  });
+
+  it("can be undone back to the upload it replaced", async () => {
+    useStudio.setState(pristine, true);
+    await load(logo);
+    const before = state().drawing;
+    state().openBlank();
+    state().undo();
+    expect(state().drawing).toBe(before);
+    expect(state().options).toEqual(before!.run.options);
+  });
+
+  it("records drawing a shape, from press to release, as one step", () => {
+    state().beginDrag("Add circle");
+    const id = state().addShape({ kind: "circle", cx: 500, cy: 500, r: 10 })!;
+    for (const r of [40, 80, 100]) state().dragShape(id, { r });
+    state().endGesture();
+    expect(state().past.map((e) => e.label)).toEqual(["Add circle"]);
+    expect(area()).toEqual([200, 200]);
+    state().undo();
+    expect(area()).toEqual([0, 0]);
+    expect(state().selection).toBeNull();
+  });
+
+  it("drops a cancelled shape and its selection", () => {
+    state().beginDrag("Add circle");
+    state().addShape({ kind: "circle", cx: 500, cy: 500, r: 10 });
+    state().cancelGesture();
+    expect(state().drawing!.custom).toEqual([]);
+    expect(state().selection).toBeNull();
+    expect(state().past).toHaveLength(0);
+  });
+
+  it("applies shapes in order, and lets that order change", () => {
+    state().addShape({ kind: "circle", cx: 500, cy: 500, r: 100 });
+    state().setOp("cut");
+    const cut = state().selection!;
+    expect(area()).toEqual([0, 0]);
+    state().setOp("add");
+    state().addShape({ kind: "rect", cx: 500, cy: 550, width: 400, height: 100, radius: 0, angle: 0 });
+    state().setOp("cut");
+    expect(area()).toEqual([200, 100]);
+    state().reorder(state().selection!, -1);
+    expect(state().drawing!.custom.map((c) => c.op)).toEqual(["cut", "add"]);
+    expect(area()).toEqual([200, 200]);
+    expect(cut).toBe("added-1");
+  });
+
+  it("counts only circles that are part of the logo", () => {
+    state().addCircle({ x: 500, y: 500 }, 100);
+    state().setOp("guide");
+    expect(sceneOf(state().drawing!).report.total).toBe(0);
+    expect(sceneOf(state().drawing!).labels).toHaveProperty(state().selection!);
+    state().setOp("add");
+    expect(sceneOf(state().drawing!).report).toMatchObject({ total: 1, onScale: 1 });
+  });
+
+  it("copies and mirrors", () => {
+    state().addShape({ kind: "circle", cx: 400, cy: 450, r: 30 });
+    state().duplicate(state().selection!, true);
+    expect(findCircle(state().drawing!, state().selection!)).toMatchObject({ id: "added-2", cx: 600, cy: 450, r: 30 });
+    state().duplicate("added-1");
+    expect(state().drawing!.custom.map((c) => c.id)).toEqual(["added-1", "added-3", "added-2"]);
+  });
+
+  it("changes scale and grid without needing an image", async () => {
+    state().addShape({ kind: "rect", cx: 500, cy: 500, width: 170, height: 100, radius: 0, angle: 0 });
+    state().snapToScale("added-1");
+    expect(sceneOf(state().drawing!).labels["added-1"]).toBe("1 : φ");
+    state().setProportions({ system: "grid" });
+    await settled();
+    expect(state().drawing!.guides.modules).toBe(true);
+    expect(sceneOf(state().drawing!).labels["added-1"]).toBeUndefined();
+    state().snapToScale("added-1");
+    expect(sceneOf(state().drawing!).labels["added-1"]).toMatch(/u$/);
+    state().setProportions({ system: "golden" });
+    await settled();
+    expect(state().drawing!.guides.modules).toBe(true);
+  });
+});
+
+describe("shapes on top of an upload", () => {
+  it("cut into the traced logo, and survive an edit of the outline underneath", () => {
+    const big = circles().at(-1)!;
+    state().setOp("cut");
+    state().addShape({ kind: "circle", cx: big.cx + big.r, cy: big.cy, r: 60 });
+    const model = () => sceneOf(state().drawing!).model;
+    expect(model().shapes).toHaveProperty("added-1");
+    expect(circles()).toHaveLength(3);
+    state().setShape(big.id, { r: big.r + 10 }, "Resize circle");
+    expect(model().shapes[big.id]).toMatchObject({ r: expect.closeTo(big.r + 10, 6) });
+    expect(model().shapes).toHaveProperty("added-1");
+    state().resetEdits();
+    expect(model().shapes[big.id]).toMatchObject({ r: expect.closeTo(big.r, 6) });
+    expect(state().drawing!.custom).toHaveLength(1);
+  });
+
+  it("draw one guide per added circle, whole, even where the logo uses only part of it", () => {
+    const big = circles().at(-1)!;
+    state().setOp("cut");
+    state().addShape({ kind: "circle", cx: big.cx + big.r, cy: big.cy, r: 60 });
+    const drawn = sceneOf(state().drawing!).guides.filter((g) => g.type === "circle" && g.shapeId === "added-1");
+    expect(drawn).toHaveLength(1);
+    state().toggleHidden("added-1");
+    expect(sceneOf(state().drawing!).guides.some((g) => g.type === "circle" && g.shapeId === "added-1")).toBe(false);
   });
 });

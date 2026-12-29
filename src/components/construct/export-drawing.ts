@@ -12,6 +12,9 @@ const LOGO_PNG = 2048;
 export function exportSvg(drawing: Drawing, content: "logo" | "both" | "grid"): string {
   const { model, guides } = sceneOf(drawing);
   const { style } = drawing;
+  if (content === "logo" && model.layers.every((layer) => layer.loops.length === 0)) {
+    throw new TraceError("There is no logo to export yet. Draw a shape that adds to it first.");
+  }
   if (content === "both") return buildLogoSvg({ model, guides, style, content, crop: "artboard" });
   return buildLogoSvg({
     model,

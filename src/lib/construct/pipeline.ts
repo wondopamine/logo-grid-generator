@@ -3,6 +3,7 @@ import { defaultDetail, fitTrace } from "./fit";
 import { sampleSegment } from "./path";
 import { applyProportions, describeProportions } from "./proportions";
 import { traceImage } from "./trace";
+import { ARTBOARD, ARTWORK_SIZE } from "./types";
 import type {
   Evidence,
   FitResult,
@@ -22,7 +23,8 @@ export interface PipelineOptions {
 }
 
 export interface PipelineRun {
-  image: RasterImage;
+  /** null for a drawing started from nothing. */
+  image: RasterImage | null;
   options: PipelineOptions;
   trace: TraceResult;
   /** The value `options.detail` resolved to. */
@@ -50,8 +52,30 @@ function sameProportions(a: ProportionOptions, b: ProportionOptions): boolean {
   return a.system === b.system && a.strength === b.strength && a.halfSteps === b.halfSteps && a.divisions === b.divisions;
 }
 
+const EMPTY_FIT: FitResult = { model: { shapes: {}, layers: [], mirrorX: null, pairs: [] }, evidence: {} };
+const MARGIN = (ARTBOARD - ARTWORK_SIZE) / 2;
+const EMPTY_BOX = { x: MARGIN, y: MARGIN, width: ARTWORK_SIZE, height: ARTWORK_SIZE };
+const EMPTY_TRACE: TraceResult = {
+  kind: "solid",
+  detectedKind: "solid",
+  rough: false,
+  layers: [],
+  regions: [],
+  bounds: EMPTY_BOX,
+  imageBox: EMPTY_BOX,
+  mirror: { x: ARTBOARD / 2, score: 0, applied: false },
+};
+
+/** A drawing without an upload: no outline of its own, only the scale that added shapes are measured on. */
+function runEmpty(options: PipelineOptions): PipelineRun {
+  const { model } = EMPTY_FIT;
+  const report = describeProportions(model, options.proportions);
+  return { image: null, options, trace: EMPTY_TRACE, detail: 0, fit: EMPTY_FIT, base: EMPTY_FIT, model, report };
+}
+
 /** Throws TraceError when the upload holds nothing usable. */
-export function runPipeline(image: RasterImage, options: PipelineOptions, previous?: PipelineRun | null): PipelineRun {
+export function runPipeline(image: RasterImage | null, options: PipelineOptions, previous?: PipelineRun | null): PipelineRun {
+  if (!image) return runEmpty(options);
   const before = previous?.image === image ? previous : null;
   const trace = before && sameTraceOptions(before.options.trace, options.trace) ? before.trace : traceImage(image, options.trace);
   const detail = options.detail ?? defaultDetail(trace);

@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronDown, Copy, Download, FileImage, Redo2, Shapes, Undo2, Upload as UploadIcon } from "lucide-react";
+import { ChevronDown, Copy, Download, FileImage, Grid3x3, Redo2, Shapes, Undo2, Upload as UploadIcon } from "lucide-react";
 import Link from "next/link";
 
 import { Button } from "@/components/ui/button";
@@ -94,7 +94,7 @@ function ExportMenu() {
 }
 
 /** `name` is the open file, or null on the first screen. */
-export function Header({ name, onReplace }: { name: string | null; onReplace: () => void }) {
+export function Header({ name, onReplace, onBlank }: { name: string | null; onReplace: () => void; onBlank: () => void }) {
   const undo = useStudio((s) => s.undo);
   const redo = useStudio((s) => s.redo);
   const lastDone = useStudio((s) => s.past.at(-1)?.label);
@@ -111,9 +111,13 @@ export function Header({ name, onReplace }: { name: string | null; onReplace: ()
           <span className="min-w-0 truncate text-[13px] text-[var(--slate-11)]" title={name}>
             {name}
           </span>
-          <Button variant="outline" className="h-8 text-[13px] max-[899px]:h-10" onClick={onReplace}>
+          <Button variant="outline" className="h-8 text-[13px] max-[899px]:h-10" title="Open another logo or sketch" onClick={onReplace}>
             <UploadIcon />
-            <span className="max-[480px]:sr-only">Replace</span>
+            <span className="max-[700px]:sr-only">Upload</span>
+          </Button>
+          <Button variant="outline" className="h-8 text-[13px] max-[899px]:h-10" title="Start over on a blank grid. Undo brings this drawing back." onClick={onBlank}>
+            <Grid3x3 />
+            <span className="max-[700px]:sr-only">Blank grid</span>
           </Button>
           <div className="ml-auto flex items-center gap-1">
             <Button variant="ghost" size="icon" className={tool} disabled={!lastDone} aria-label="Undo" title={lastDone ? `Undo ${lastDone.toLowerCase()} (${MOD}Z)` : undefined} onClick={undo}>

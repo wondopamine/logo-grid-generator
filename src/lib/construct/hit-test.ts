@@ -1,5 +1,7 @@
 /** Finding the construction shape under the pointer. */
 import { arcSpan, dist, distanceToShape, nearestOnShape, segmentEnds } from "./geometry";
+import { toLocal } from "./added";
+import type { AddedRect } from "./combine";
 import { loopPath } from "./path";
 import type { CircleShape, GuideItem, LogoModel, Pt } from "./types";
 
@@ -75,4 +77,26 @@ export function shapeOutline(model: LogoModel, id: string): string {
       }),
     )
     .join("");
+}
+
+/** Which side or corner of a rectangle is held: -1 left or top, 1 right or bottom, 0 neither. */
+export interface Grip {
+  x: -1 | 0 | 1;
+  y: -1 | 0 | 1;
+}
+
+/** The side or corner of a rectangle under the pointer. Corners reach a little further, since they are what people aim for. */
+export function hitRect(rect: AddedRect, p: Pt, tolerance: number): { grip: Grip; distance: number } | null {
+  const q = toLocal(rect, p);
+  const [hw, hh] = [rect.width / 2, rect.height / 2];
+  const [right, bottom] = [q.x < 0 ? -1 : 1, q.y < 0 ? -1 : 1] as const;
+  const [dx, dy] = [Math.abs(q.x) - hw, Math.abs(q.y) - hh];
+  const corner = Math.hypot(dx, dy);
+  // On a small rectangle the corners must leave room for the sides between them.
+  if (corner <= Math.min(tolerance * 1.4, Math.max(tolerance * 0.5, Math.min(hw, hh) * 0.6))) return { grip: { x: right, y: bottom }, distance: Math.min(corner, tolerance) };
+  const upright = dy <= 0 && Math.abs(dx) <= tolerance;
+  const level = dx <= 0 && Math.abs(dy) <= tolerance;
+  if (upright && (!level || Math.abs(dx) <= Math.abs(dy))) return { grip: { x: right, y: 0 }, distance: Math.abs(dx) };
+  if (level) return { grip: { x: 0, y: bottom }, distance: Math.abs(dy) };
+  return null;
 }

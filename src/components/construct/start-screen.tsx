@@ -1,6 +1,6 @@
 "use client";
 
-import { ImageUp, LoaderCircle } from "lucide-react";
+import { Grid3x3, ImageUp, LoaderCircle } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { SAMPLES, type Sample } from "@/lib/construct/samples";
@@ -9,7 +9,17 @@ import { cn } from "@/lib/utils";
 
 const asImage = (svg: string) => `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 
-export function StartScreen({ dragging, onChoose, onSample }: { dragging: boolean; onChoose: () => void; onSample: (sample: Sample) => void }) {
+export function StartScreen({
+  dragging,
+  onChoose,
+  onBlank,
+  onSample,
+}: {
+  dragging: boolean;
+  onChoose: () => void;
+  onBlank: () => void;
+  onSample: (sample: Sample) => void;
+}) {
   const busy = useStudio((s) => s.busy === "reading");
   const notice = useStudio((s) => s.notice);
 
@@ -27,7 +37,7 @@ export function StartScreen({ dragging, onChoose, onSample }: { dragging: boolea
               {dragging ? "Drop it here" : "Drop a logo or a photo of your sketch"}
             </h2>
             <p className="text-balance mt-3 max-w-[440px] text-[15px] leading-6 text-[var(--slate-11)]">
-              It is rebuilt from true circles and straight lines. Drag any circle to reshape the logo, or snap everything to the golden ratio or a grid.
+              It is rebuilt from true circles and straight lines. Drag any circle to reshape it, add or cut shapes, and snap everything to the golden ratio or a grid.
             </p>
             <div className="mt-6 flex h-10 items-center gap-3">
               {busy ? (
@@ -41,7 +51,10 @@ export function StartScreen({ dragging, onChoose, onSample }: { dragging: boolea
                     <ImageUp />
                     Choose file
                   </Button>
-                  <span className="text-sm text-[var(--slate-11)] max-[480px]:hidden">or paste from the clipboard</span>
+                  <Button variant="outline" className="h-10 px-4 text-sm" onClick={onBlank}>
+                    <Grid3x3 />
+                    Blank grid
+                  </Button>
                 </>
               )}
             </div>
@@ -53,7 +66,7 @@ export function StartScreen({ dragging, onChoose, onSample }: { dragging: boolea
                 </p>
               ) : (
                 <p className="text-[13px] leading-5 text-[var(--slate-11)]">
-                  PNG, JPG, WebP, GIF or SVG, up to 30 MB.
+                  PNG, JPG, WebP, GIF or SVG, up to 30 MB. Pasting works too.
                   <br />
                   Your image stays on this device.
                 </p>

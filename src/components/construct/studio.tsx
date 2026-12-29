@@ -50,6 +50,7 @@ export function Studio() {
   const busy = useStudio((s) => s.busy);
   const status = useStudio((s) => s.status);
   const open = useStudio((s) => s.open);
+  const openBlank = useStudio((s) => s.openBlank);
   const notify = useStudio((s) => s.notify);
   const picker = useRef<HTMLInputElement>(null);
   const [reveal, setReveal] = useState<{ id: string; count: number } | null>(null);
@@ -75,11 +76,20 @@ export function Studio() {
     return () => window.removeEventListener("paste", onPaste);
   }, [open, openFile]);
 
+  useEffect(() => {
+    // Nothing is stored anywhere, so a stray reload would lose the drawing.
+    const onLeave = (event: BeforeUnloadEvent) => {
+      if (useStudio.getState().past.length > 0) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", onLeave);
+    return () => window.removeEventListener("beforeunload", onLeave);
+  }, []);
+
   const choose = () => picker.current?.click();
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[var(--slate-1)] text-[var(--slate-12)]">
-      <Header name={name} onReplace={choose} />
+      <Header name={name} onReplace={choose} onBlank={openBlank} />
       <input
         ref={picker}
         type="file"
@@ -100,12 +110,12 @@ export function Studio() {
           <Panel reveal={reveal} />
           {dragging || busy === "reading" ? (
             <div className="absolute inset-0 z-40 grid place-items-center bg-[var(--slate-1)]/80 text-lg font-medium">
-              {dragging ? "Drop to replace the logo" : "Finding the circles and lines"}
+              {dragging ? "Drop to open it" : "Finding the circles and lines"}
             </div>
           ) : null}
         </main>
       ) : (
-        <StartScreen dragging={dragging} onChoose={choose} onSample={openSample} />
+        <StartScreen dragging={dragging} onChoose={choose} onBlank={openBlank} onSample={openSample} />
       )}
       <div aria-live="polite" className="sr-only">
         {status}

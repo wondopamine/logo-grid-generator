@@ -1,3 +1,5 @@
+import { fromLocal } from "@/lib/construct/added";
+import type { AddedRect } from "@/lib/construct/combine";
 import { clamp } from "@/lib/construct/geometry";
 import { ARTBOARD, type Pt } from "@/lib/construct/types";
 
@@ -42,6 +44,12 @@ export const toScreen = (view: View, size: Size, p: Pt): Pt => ({
   x: (p.x - view.x) * view.zoom + size.width / 2,
   y: (p.y - view.y) * view.zoom + size.height / 2,
 });
+
+/** Screen pixels between a rectangle and the handle that turns it. */
+const TURN_ARM = 28;
+
+/** Where that handle is, on the artboard. */
+export const turnHandle = (rect: AddedRect, zoom: number): Pt => fromLocal(rect, { x: 0, y: -rect.height / 2 - TURN_ARM / zoom });
 
 /** The view in which artboard point `art` sits at screen position `p`. */
 export function viewWith(size: Size, art: Pt, p: Pt, zoom: number): View {

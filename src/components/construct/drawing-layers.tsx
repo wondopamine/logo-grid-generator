@@ -2,11 +2,16 @@
 
 import { memo } from "react";
 
+import { addedPath, fromLocal, ownerOf } from "@/lib/construct/added";
+import type { AddedRect } from "@/lib/construct/combine";
 import { guideAttributes, LABEL_FONT, LABEL_SIZE, logoAttributes } from "@/lib/construct/guide-style";
 import { shapeOutline } from "@/lib/construct/hit-test";
 import { layerPath } from "@/lib/construct/path";
-import type { CircleShape, GuideItem, LineShape, LogoModel, PresentationStyle, TracedRegion } from "@/lib/construct/types";
+import type { CircleShape, GuideItem, LineShape, LogoModel, PresentationStyle, Pt, TracedRegion } from "@/lib/construct/types";
 import { ARTBOARD } from "@/lib/construct/types";
+import type { SnapHint } from "@/lib/construct/snap";
+
+import { turnHandle } from "./view";
 
 /** Labels follow the zoom only within the range where they are pleasant to read, in screen pixels. */
 const LABEL_MIN = 12;
@@ -100,7 +105,7 @@ export function ShapeHighlight({
   strength,
 }: {
   model: LogoModel;
-  shape: CircleShape | LineShape;
+  shape: CircleShape | LineShape | AddedRect;
   color: string;
   strength: "selected" | "hover" | "partner";
 }) {
@@ -112,11 +117,14 @@ export function ShapeHighlight({
     strokeDasharray: strength === "partner" ? "6 5" : undefined,
     vectorEffect: "non-scaling-stroke" as const,
   };
+  const parts = shape.kind === "rect" ? Object.keys(model.shapes).filter((id) => ownerOf(id) === shape.id) : [shape.id];
   return (
     <g pointerEvents="none">
-      {shape.kind === "circle" ? <circle cx={shape.cx} cy={shape.cy} r={shape.r} {...guide} /> : <line {...across(shape)} {...guide} />}
+      {shape.kind === "circle" ? <circle cx={shape.cx} cy={shape.cy} r={shape.r} {...guide} /> : null}
+      {shape.kind === "line" ? <line {...across(shape)} {...guide} /> : null}
+      {shape.kind === "rect" ? <path d={addedPath(shape)} {...guide} /> : null}
       <path
-        d={shapeOutline(model, shape.id)}
+        d={parts.map((id) => shapeOutline(model, id)).join("")}
         fill="none"
         stroke={color}
         strokeWidth={strength === "partner" ? 2.5 : 4}
@@ -146,6 +154,51 @@ export function CircleHandles({ circle, color, paper, zoom }: { circle: CircleSh
       <circle cx={cx} cy={cy} r={(size + 1.5) / zoom} {...handle} fill={color} stroke={paper} />
     </g>
   );
+}
+
+export function RectHandles({ rect, color, paper, zoom }: { rect: AddedRect; color: string; paper: string; zoom: number }) {
+  const [hw, hh] = [rect.width / 2, rect.height / 2];
+  const small = Math.min(hw, hh) * zoom < 26;
+  const size = (small ? 3 : 4) / zoom;
+  const handle = { fill: paper, stroke: color, strokeWidth: 2, vectorEffect: "non-scaling-stroke" as const };
+  const grips = [-1, 0, 1].flatMap((x) => [-1, 0, 1].map((y) => ({ x, y }))).filter(({ x, y }) => (x !== 0 || y !== 0) && (!small || (x !== 0 && y !== 0)));
+  const turn = turnHandle(rect, zoom);
+  const top = fromLocal(rect, { x: 0, y: -hh });
+  const degrees = (rect.angle * 180) / Math.PI;
+  return (
+    <g pointerEvents="none">
+      <line x1={top.x} y1={top.y} x2={turn.x} y2={turn.y} stroke={color} strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
+      {grips.map(({ x, y }) => {
+        const at = fromLocal(rect, { x: x * hw, y: y * hh });
+        return <rect key={`${x} ${y}`} x={at.x - size} y={at.y - size} width={size * 2} height={size * 2} transform={`rotate(${degrees} ${at.x} ${at.y})`} {...handle} />;
+      })}
+      <circle cx={turn.x} cy={turn.y} r={5 / zoom} {...handle} />
+      <circle cx={rect.cx} cy={rect.cy} r={(small ? 4.5 : 6) / zoom} {...handle} fill={color} stroke={paper} />
+    </g>
+  );
+}
+
+/** Lines from a moving shape to whatever it lines up with. Drawn only while that is exactly true. */
+export function SnapLayer({ hints, color, zoom }: { hints: SnapHint[]; color: string; zoom: number }) {
+  const arm = 4.5 / zoom;
+  const cross = (x: number, y: number) => `M${x - arm} ${y - arm}l${arm * 2} ${arm * 2}M${x - arm} ${y + arm}l${arm * 2} ${-arm * 2}`;
+  const line = { stroke: color, strokeWidth: 1.5, vectorEffect: "non-scaling-stroke" as const, fill: "none" };
+  return (
+    <g pointerEvents="none" data-part="snaps">
+      {hints.map(({ kind, shapeId, from, to }, i) => (
+        <g key={`${kind} ${shapeId ?? i}`}>
+          {from && to ? <line x1={from.x} y1={from.y} x2={to.x} y2={to.y} {...line} strokeDasharray="4 3" /> : null}
+          {to ? <path d={cross(to.x, to.y)} {...line} /> : null}
+          {from ? <path d={cross(from.x, from.y)} {...line} /> : null}
+        </g>
+      ))}
+    </g>
+  );
+}
+
+/** Where the next shape will begin. */
+export function StartMark({ at, color, zoom }: { at: Pt; color: string; zoom: number }) {
+  return <circle cx={at.x} cy={at.y} r={4 / zoom} fill={color} stroke="#ffffff" strokeWidth={1.5} vectorEffect="non-scaling-stroke" pointerEvents="none" />;
 }
 
 export function RegionLayer({

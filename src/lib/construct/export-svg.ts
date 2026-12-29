@@ -17,7 +17,7 @@ export interface ExportInput {
 /** Layer names as they appear in Illustrator or Figma. */
 const GROUP_NAMES: Record<GuideRole, string> = {
   circle: "circles",
-  custom: "custom-circles",
+  custom: "added-shapes",
   phi: "phi-circles",
   line: "lines",
   center: "centers",

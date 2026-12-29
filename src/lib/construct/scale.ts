@@ -10,7 +10,7 @@ const ON_MODULE = 0.02;
 const HALVES_BELOW = 10;
 
 const SUPERSCRIPTS = "⁰¹²³⁴⁵⁶⁷⁸⁹";
-const superscript = (n: number) => (n < 0 ? "⁻" : "") + [...String(Math.abs(n))].map((c) => SUPERSCRIPTS[Number(c)]).join("");
+export const superscript = (n: number) => (n < 0 ? "⁻" : "") + [...String(Math.abs(n))].map((c) => SUPERSCRIPTS[Number(c)]).join("");
 
 /** Distance between neighbouring steps of the golden scale, as a power of phi. */
 export const goldenStep = (options: ProportionOptions) => (options.halfSteps ? 0.5 : 1);

@@ -1,6 +1,8 @@
 /** Everything the editor knows, and the history of the drawing. */
 import { create } from "zustand";
-import { ARTWORK_SIZE, PHI, TraceError } from "./types";
+import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
+import { addedId, asCircle, onScale, patchAdded, reflected, type AddedPatch } from "./added";
+import { NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
 import { DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
@@ -9,7 +11,6 @@ import { applyTheme, defaultStyle, THEMES } from "./themes";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
 import type {
   CircleShape,
-  GuideCircle,
   GuideSettings,
   LogoModel,
   PresentationStyle,
@@ -21,8 +22,9 @@ import type {
 
 export interface Upload {
   name: string;
-  image: RasterImage;
-  /** Shows the same pixels as `image`. */
+  /** null for a drawing started from a blank grid. */
+  image: RasterImage | null;
+  /** Shows the same pixels as `image`. Empty without one. */
   url: string;
 }
 
@@ -30,8 +32,8 @@ export interface Upload {
 export interface Drawing {
   upload: Upload;
   run: PipelineRun;
-  /** Circles the user added. */
-  custom: GuideCircle[];
+  /** Shapes the user added, in the order they are applied to the logo. */
+  custom: AddedShape[];
   /** Shapes whose guides are switched off. */
   hidden: ReadonlySet<string>;
   guides: GuideSettings;
@@ -59,7 +61,11 @@ export interface Notice {
   tone: "error" | "info";
 }
 
-export type Tool = "select" | "regions";
+export type DrawTool = "circle" | "rect";
+export type Tool = "select" | "regions" | DrawTool;
+
+/** An added shape before it has a name. */
+export type NewShape = AddedShape extends infer S ? (S extends AddedShape ? Omit<S, "id" | "op"> : never) : never;
 
 export interface StudioState {
   drawing: Drawing | null;
@@ -74,11 +80,16 @@ export interface StudioState {
   selection: string | null;
   hover: string | null;
   tool: Tool;
+  /** What the next shape does to the logo. */
+  op: AddedOp;
+  /** Dragged shapes stop at tangents, centres, the grid and the scale. */
+  snapping: boolean;
   /** Opacity of the upload beneath the drawing, 0..1. */
   original: number;
   comparing: boolean;
 
   open: (load: () => Promise<Upload>) => Promise<boolean>;
+  openBlank: () => void;
   setTrace: (patch: Partial<TraceOptions>, live?: boolean) => void;
   setDetail: (detail: number, live?: boolean) => void;
   setProportions: (patch: Partial<ProportionOptions>, live?: boolean) => void;
@@ -90,11 +101,21 @@ export interface StudioState {
   endGesture: () => void;
   cancelGesture: () => void;
   /** Returns false when the outline could not follow. */
-  dragShape: (id: string, patch: ShapePatch) => boolean;
-  setShape: (id: string, patch: ShapePatch, label: string) => void;
+  dragShape: (id: string, patch: ShapePatch | AddedPatch) => boolean;
+  setShape: (id: string, patch: ShapePatch | AddedPatch, label: string) => void;
   stepRadius: (id: string, direction: 1 | -1) => void;
 
+  /** Adds a shape that does what `op` says and selects it. Part of the open gesture, if there is one. */
+  addShape: (shape: NewShape) => string | null;
+  /** Adds a circle with its radius on the scale. */
   addCircle: (at: { x: number; y: number }, r: number) => void;
+  /** What a shape does to the logo: the selected one if the user added it, and every one drawn from now on. */
+  setOp: (op: AddedOp) => void;
+  snapToScale: (id: string) => void;
+  /** With `mirrored`, the copy lands on the other side of the centre line. */
+  duplicate: (id: string, mirrored?: boolean) => void;
+  /** Later shapes act on what the earlier ones left. */
+  reorder: (id: string, direction: 1 | -1) => void;
   /** Deletes an added circle, or hides one the logo is built from. */
   removeShape: (id: string) => void;
   toggleHidden: (id: string) => void;
@@ -108,6 +129,7 @@ export interface StudioState {
   select: (id: string | null) => void;
   setHover: (id: string | null) => void;
   setTool: (tool: Tool) => void;
+  setSnapping: (snapping: boolean) => void;
   setOriginal: (opacity: number) => void;
   setComparing: (comparing: boolean) => void;
   notify: (text: string, tone?: Notice["tone"]) => void;
@@ -119,6 +141,8 @@ const HISTORY_LIMIT = 200;
 const MERGE_MS = 800;
 const MIN_RADIUS = 2;
 const ORIGINAL_UNDER_SKETCH = 0.3;
+/** Far enough for a copy to be seen beside its original. */
+const COPY_OFFSET = 20;
 
 const STYLE_LABELS: Record<keyof PresentationStyle, string> = {
   background: "Change background",
@@ -131,12 +155,22 @@ const STYLE_LABELS: Record<keyof PresentationStyle, string> = {
 
 const START_OPTIONS: PipelineOptions = { trace: DEFAULT_TRACE_OPTIONS, detail: null, proportions: DEFAULT_PROPORTIONS };
 
-export const logoColors = (model: LogoModel): string[] => [...new Set(model.layers.map((layer) => layer.color))];
+/** The logo's own colours. Shapes drawn from nothing start out in the default ink. */
+export const logoColors = (model: LogoModel): string[] =>
+  model.layers.length > 0 ? [...new Set(model.layers.map((layer) => layer.color))] : [NEW_LAYER_COLOR];
+
+export const isBlank = (drawing: Drawing): boolean => drawing.upload.image === null;
+
+export const findAdded = (drawing: Drawing, id: string | null): AddedShape | null =>
+  drawing.custom.find((c) => c.id === id) ?? null;
+
+/** Where copies are mirrored. The artwork is centred on the artboard, but a symmetric logo knows its own axis better. */
+export const centreLine = (drawing: Drawing): number => drawing.run.model.mirrorX ?? ARTBOARD / 2;
 
 /** The circle with this id, whether the logo is built from it or the user added it. */
 export function findCircle(drawing: Drawing, id: string): CircleShape | null {
-  const added = drawing.custom.find((c) => c.id === id);
-  if (added) return { ...added, kind: "circle" };
+  const added = findAdded(drawing, id);
+  if (added) return asCircle(added);
   const shape = drawing.run.model.shapes[id];
   return shape?.kind === "circle" ? shape : null;
 }
@@ -176,6 +210,17 @@ function firstDrawing(upload: Upload): Drawing {
     hidden: new Set(),
     guides: DEFAULT_GUIDES,
     style: defaultStyle(logoColors(run.model), rough ? "tint" : "solid"),
+  };
+}
+
+function blankDrawing(): Drawing {
+  return {
+    upload: { name: "Untitled", image: null, url: "" },
+    run: runPipeline(null, { ...START_OPTIONS, proportions: { ...DEFAULT_PROPORTIONS, system: "golden" } }),
+    custom: [],
+    hidden: new Set(),
+    guides: { ...DEFAULT_GUIDES, modules: true },
+    style: defaultStyle([NEW_LAYER_COLOR], "solid"),
   };
 }
 
@@ -295,20 +340,40 @@ export const useStudio = create<StudioState>()((set, get) => {
   };
 
   /** One hand edit, applied to the model on screen. */
-  const move = (id: string, patch: ShapePatch): boolean => {
+  const move = (id: string, patch: ShapePatch | AddedPatch): boolean => {
     const { drawing } = get();
     if (!drawing || !gesture) return false;
-    if (drawing.custom.some((c) => c.id === id)) {
-      patchDrawing({ custom: drawing.custom.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+    if (findAdded(drawing, id)) {
+      patchDrawing({ custom: drawing.custom.map((c) => (c.id === id ? patchAdded(c, patch) : c)) });
       return true;
     }
-    const result = reshape(gesture.origin, drawing.run.model, id, patch);
+    const result = reshape(gesture.origin, drawing.run.model, id, patch as ShapePatch);
     if (result.model !== drawing.run.model) {
       gesture.reshaped = true;
       patchDrawing({ run: relabel(drawing.run, result.model) });
     }
     return result.ok;
   };
+
+  const freeId = (drawing: Drawing): string => {
+    let n = 1;
+    while (findAdded(drawing, addedId(n))) n++;
+    return addedId(n);
+  };
+
+  /** Put `shape` after `after`, or last, and select it. */
+  const insert = (label: string, shape: AddedShape, after?: string) => {
+    const place = () => {
+      const { custom } = get().drawing!;
+      const at = after ? custom.findIndex((c) => c.id === after) + 1 : custom.length;
+      patchDrawing({ custom: [...custom.slice(0, at), shape, ...custom.slice(at)] });
+    };
+    if (gesture && !gesture.closing) place();
+    else change(label, false, place);
+    set({ selection: shape.id, hover: null, tool: "select" });
+  };
+
+  const nameOf = (shape: AddedShape) => (shape.kind === "circle" ? "circle" : "rectangle");
 
   return {
     drawing: null,
@@ -321,9 +386,30 @@ export const useStudio = create<StudioState>()((set, get) => {
     selection: null,
     hover: null,
     tool: "select",
+    op: "add",
+    snapping: true,
     original: 0,
     comparing: false,
 
+    openBlank: () => {
+      opening++;
+      settle();
+      const next = blankDrawing();
+      const before = get().drawing;
+      if (before) remember("Start a blank grid", before);
+      set({
+        drawing: next,
+        options: next.run.options,
+        busy: null,
+        notice: null,
+        selection: null,
+        hover: null,
+        tool: "circle",
+        op: "add",
+        original: 0,
+        status: "Blank grid ready. Draw a circle to begin.",
+      });
+    },
     open: async (load) => {
       const ticket = ++opening;
       settle();
@@ -368,7 +454,8 @@ export const useStudio = create<StudioState>()((set, get) => {
       const label = "system" in patch ? "Change proportions" : "strength" in patch ? "Change strength" : "divisions" in patch ? "Change divisions" : "Half steps";
       const { system } = options.proportions;
       // The squares come and go with the system that is built on them.
-      const guides = patch.system && patch.system !== system && [patch.system, system].includes("grid") ? { modules: patch.system === "grid" } : undefined;
+      const blank = get().drawing?.upload.image === null;
+      const guides = !blank && patch.system && patch.system !== system && [patch.system, system].includes("grid") ? { modules: patch.system === "grid" } : undefined;
       setOptions(label, live, { ...options, proportions: { ...options.proportions, ...patch } }, guides);
     },
     toggleRegion: (id) => {
@@ -393,7 +480,8 @@ export const useStudio = create<StudioState>()((set, get) => {
       gesture = null;
       cancelRun?.();
       cancelRun = null;
-      set({ drawing: before, options: before.run.options, busy: null });
+      const { selection } = get();
+      set({ drawing: before, options: before.run.options, busy: null, selection: exists(before, selection) ? selection : null });
     },
     dragShape: move,
     setShape: (id, patch, label) => {
@@ -425,30 +513,76 @@ export const useStudio = create<StudioState>()((set, get) => {
       setShape(id, { r }, "Resize circle");
     },
 
+    addShape: (added) => {
+      const { drawing, op } = get();
+      if (!drawing) return null;
+      const shape: AddedShape = { ...added, id: freeId(drawing), op };
+      insert(`Add ${nameOf(shape)}`, shape);
+      set({ status: `${shape.kind === "circle" ? "Circle" : "Rectangle"} added` });
+      return shape.id;
+    },
     addCircle: (at, r) => {
-      const { drawing, options } = get();
+      const { drawing, options, addShape } = get();
       if (!drawing) return;
-      const taken = new Set(drawing.custom.map((c) => c.id));
-      let n = 1;
-      while (taken.has(`added-${n}`)) n++;
       const { unit } = drawing.run.report;
       const radius = unit > 0 ? snapRadius(r, options.proportions, unit) : round(r);
-      const circle: GuideCircle = { id: `added-${n}`, cx: round(at.x), cy: round(at.y), r: radius };
+      addShape({ kind: "circle", cx: round(at.x), cy: round(at.y), r: radius });
+    },
+    setOp: (op) => {
+      const { drawing, selection } = get();
+      set({ op });
+      const shape = drawing && findAdded(drawing, selection);
+      if (!shape || shape.op === op) return;
+      change("Change what a shape does", false, () =>
+        patchDrawing({ custom: get().drawing!.custom.map((c) => (c.id === shape.id ? { ...c, op } : c)) }),
+      );
+    },
+    snapToScale: (id) => {
+      const { drawing, options, setShape } = get();
+      const { unit } = drawing?.run.report ?? { unit: 0 };
+      const added = drawing && findAdded(drawing, id);
+      if (added) {
+        change("Snap to scale", false, () =>
+          patchDrawing({ custom: get().drawing!.custom.map((c) => (c.id === id ? onScale(c, options.proportions, unit) : c)) }),
+        );
+        return;
+      }
+      const circle = drawing && findCircle(drawing, id);
+      if (circle) setShape(id, { r: snapRadius(circle.r, options.proportions, unit) }, "Snap to scale");
+    },
+    duplicate: (id, mirrored = false) => {
+      const { drawing } = get();
+      const shape = drawing && findAdded(drawing, id);
+      if (!shape) return;
       settle();
-      change("Add circle", false, () => patchDrawing({ custom: [...drawing.custom, circle] }));
-      set({ selection: circle.id, tool: "select", status: "Circle added" });
+      const copy = mirrored
+        ? reflected(shape, centreLine(drawing))
+        : { ...shape, cx: shape.cx + COPY_OFFSET, cy: shape.cy + COPY_OFFSET };
+      insert(mirrored ? `Mirror ${nameOf(shape)}` : `Duplicate ${nameOf(shape)}`, { ...copy, id: freeId(drawing) }, id);
+      set({ status: mirrored ? "Mirrored copy added" : "Copy added" });
+    },
+    reorder: (id, direction) => {
+      const { drawing } = get();
+      if (!drawing) return;
+      const from = drawing.custom.findIndex((c) => c.id === id);
+      const to = from + direction;
+      if (from < 0 || to < 0 || to >= drawing.custom.length) return;
+      const custom = [...drawing.custom];
+      [custom[from], custom[to]] = [custom[to], custom[from]];
+      change("Change order", false, () => patchDrawing({ custom }));
     },
     removeShape: (id) => {
       const { drawing, toggleHidden } = get();
       if (!drawing) return;
-      if (!drawing.custom.some((c) => c.id === id)) {
+      const added = findAdded(drawing, id);
+      if (!added) {
         if (!drawing.hidden.has(id)) toggleHidden(id);
         set({ selection: null });
         return;
       }
       settle();
-      change("Delete circle", false, () => patchDrawing({ custom: drawing.custom.filter((c) => c.id !== id) }));
-      set({ selection: null, hover: null, status: "Circle deleted" });
+      change(`Delete ${nameOf(added)}`, false, () => patchDrawing({ custom: get().drawing!.custom.filter((c) => c.id !== id) }));
+      set({ selection: null, hover: null, status: `${added.kind === "circle" ? "Circle" : "Rectangle"} deleted` });
     },
     toggleHidden: (id) => {
       const { drawing } = get();
@@ -477,7 +611,8 @@ export const useStudio = create<StudioState>()((set, get) => {
     setHover: (hover) => {
       if (get().hover !== hover) set({ hover });
     },
-    setTool: (tool) => set({ tool, hover: null, ...(tool === "regions" && { selection: null }) }),
+    setTool: (tool) => set({ tool, hover: null, ...(tool !== "select" && { selection: null }) }),
+    setSnapping: (snapping) => set({ snapping }),
     setOriginal: (original) => set({ original }),
     setComparing: (comparing) => set({ comparing }),
     notify: (text, tone = "info") => set({ notice: { text, tone } }),
@@ -487,3 +622,5 @@ export const useStudio = create<StudioState>()((set, get) => {
 
 /** A comfortable first size for an added circle. */
 export const FIRST_CIRCLE = ARTWORK_SIZE / PHI ** 3;
+/** The longer side of a rectangle placed with a single click. */
+export const FIRST_RECT = ARTWORK_SIZE / PHI ** 2;

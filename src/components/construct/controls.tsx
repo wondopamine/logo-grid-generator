@@ -4,24 +4,28 @@ import { useId, useState } from "react";
 
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import type { AddedOp } from "@/lib/construct/combine";
 import { cn } from "@/lib/utils";
 
 export function Segmented<T extends string>({
   label,
   value,
   options,
+  fitted,
   onChange,
 }: {
   label: string;
   value: T;
-  options: readonly { value: T; label: string }[];
+  options: readonly { value: T; label: string; hint?: string }[];
+  /** Every choice takes only the room its word needs. */
+  fitted?: boolean;
   onChange: (value: T) => void;
 }) {
   const name = useId();
   return (
-    <div role="radiogroup" aria-label={label} className="grid auto-cols-fr grid-flow-col gap-0.5 rounded-lg bg-[var(--slate-4)] p-0.5">
+    <div role="radiogroup" aria-label={label} className={cn("grid grid-flow-col gap-0.5 rounded-lg bg-[var(--slate-4)] p-0.5", !fitted && "auto-cols-fr")}>
       {options.map((option) => (
-        <label key={option.value} className="relative cursor-pointer">
+        <label key={option.value} title={option.hint} className="relative cursor-pointer">
           <input
             type="radio"
             name={name}
@@ -30,13 +34,24 @@ export function Segmented<T extends string>({
             onChange={() => onChange(option.value)}
             className="peer absolute inset-0 size-full cursor-pointer opacity-0"
           />
-          <span className="flex h-8 items-center justify-center rounded-md px-1.5 text-[13px] font-medium whitespace-nowrap text-[var(--slate-11)] transition-colors peer-checked:bg-[var(--slate-12)] peer-checked:text-[var(--slate-1)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--lime-9)] peer-hover:not-peer-checked:text-[var(--slate-12)] max-[899px]:h-10">
+          <span className="flex h-8 items-center justify-center rounded-md px-2 text-[13px] font-medium whitespace-nowrap text-[var(--slate-11)] transition-colors peer-checked:bg-[var(--slate-12)] peer-checked:text-[var(--slate-1)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--lime-9)] peer-hover:not-peer-checked:text-[var(--slate-12)] max-[899px]:h-10">
             {option.label}
           </span>
         </label>
       ))}
     </div>
   );
+}
+
+const OPS: { value: AddedOp; label: string; hint: string }[] = [
+  { value: "add", label: "Add", hint: "Joins the logo" },
+  { value: "cut", label: "Cut", hint: "Cuts a hole or a bite out of the logo" },
+  { value: "intersect", label: "Intersect", hint: "Keeps only the part of the logo inside this shape" },
+  { value: "guide", label: "Guide", hint: "Drawn for reference, does not change the logo" },
+];
+
+export function OpSwitch({ value, onChange }: { value: AddedOp; onChange: (op: AddedOp) => void }) {
+  return <Segmented label="What the shape does to the logo" value={value} options={OPS} fitted onChange={onChange} />;
 }
 
 export function SliderField({

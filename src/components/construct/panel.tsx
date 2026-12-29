@@ -1,19 +1,20 @@
 "use client";
 
-import { ChevronDown, Eye, EyeOff, Magnet, PaintBucket, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, Copy, Eye, EyeOff, FlipHorizontal2, Magnet, PaintBucket, Trash2 } from "lucide-react";
 import { memo, useDeferredValue, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { cornerRadius } from "@/lib/construct/added";
+import type { AddedRect, AddedShape } from "@/lib/construct/combine";
 import { drift } from "@/lib/construct/drift";
 import { isEdited, type PipelineRun } from "@/lib/construct/pipeline";
-import { snapRadius } from "@/lib/construct/proportions";
 import { sceneOf } from "@/lib/construct/scene";
-import { useStudio, type Drawing } from "@/lib/construct/store";
+import { isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
 import { contrast, isThemeInk, themeOf, THEMES } from "@/lib/construct/themes";
 import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type SourceKind } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
-import { ColorInput, Note, NumberInput, Segmented, SliderField, SwitchField } from "./controls";
+import { ColorInput, Note, NumberInput, OpSwitch, Segmented, SliderField, SwitchField } from "./controls";
 
 const KINDS = [
   { value: "solid", label: "Solid" },
@@ -88,55 +89,78 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
   );
 }
 
-/** The state of the drawing in numbers that are measured, always against the upload itself. */
-const ProportionReadout = memo(function ProportionReadout({ run }: { run: PipelineRun }) {
-  const { report, model, trace, options } = run;
-  const { system } = options.proportions;
+const partsList = (circles: number, lines: number) =>
+  [circles > 0 && plural(circles, "circle"), lines > 0 && plural(lines, "straight edge")].filter(Boolean).join(" and ");
+
+/** How far the traced outline is from the upload. Shapes the user added are not in it: they were never meant to match. */
+const UploadMatch = memo(function UploadMatch({ run, shapes }: { run: PipelineRun; shapes: boolean }) {
+  const { trace, model, options } = run;
   // Rounded up, so that the claim holds.
   const tenths = Math.max(1, Math.ceil((drift(trace, model) / ARTWORK_SIZE) * 1000));
   const share = `${(tenths / 10).toFixed(1)}% of the logo's size`;
+  const outline = shapes ? "Without your shapes, the outline" : "The outline";
+  if (options.proportions.system !== "none") {
+    const golden = options.proportions.system === "golden";
+    return golden && run.report.total === 0 ? null : <>{`${outline} moved by up to ${share}.`}</>;
+  }
+  if (isEdited(run)) return <>{`Your edits moved the outline by up to ${share}.`}</>;
+  if (tenths > POOR_FIT) return <>{`In places the outline misses your upload by ${share}. Try another Detail setting or a larger image.`}</>;
+  return <>{`${outline} follows your upload to within ${share}.`}</>;
+});
+
+/** The state of the drawing in numbers that are measured: the proportions of the finished logo, and its distance from the upload. */
+function ProportionReadout({ drawing }: { drawing: Drawing }) {
+  const { run, custom } = drawing;
+  const { report, model } = sceneOf(drawing);
+  const { system } = run.options.proportions;
+  const blank = isBlank(drawing);
+  const empty = model.layers.every((layer) => layer.loops.length === 0);
+  const match = blank ? null : <UploadMatch run={run} shapes={custom.some((c) => c.op !== "guide")} />;
   if (system === "none") {
     const lines = Object.values(model.shapes).length - report.total;
-    const counts = [report.total > 0 && plural(report.total, "circle"), lines > 0 && plural(lines, "straight edge")];
-    const parts = `Built from ${counts.filter(Boolean).join(" and ")}.`;
-    const match = isEdited(run)
-      ? `Your edits moved the outline by up to ${share}.`
-      : tenths > POOR_FIT
-        ? `In places the outline misses your upload by ${share}. Try another Detail setting or a larger image.`
-        : `The outline follows your upload to within ${share}.`;
-    return <Note>{`${parts} ${match}`}</Note>;
+    return (
+      <Note>
+        {empty ? "Nothing drawn yet." : `Built from ${partsList(report.total, lines)}.`} {match}
+      </Note>
+    );
   }
   const golden = system === "golden";
   const unit = report.unit.toFixed(1);
-  const scale = golden ? ` φ⁰ is a radius of ${unit}; each step is × 1.618.` : ` One module is ${unit}.`;
-  const without = golden ? "No circles here, so the golden ratio changes nothing." : "No circles here. Only level and upright edges can follow the grid.";
-  const moved = golden && report.total === 0 ? "" : `The outline moved by up to ${share}.`;
+  const scale = golden ? `Step 1 is a radius of ${unit}. Each next step is × 1.618.` : `One module is ${unit}.`;
+  const without = golden
+    ? blank
+      ? "Circles you draw stop at the golden steps."
+      : "No circles here, so the golden ratio changes nothing."
+    : blank
+      ? "What you draw stops at the grid."
+      : "No circles here. Only level and upright edges can follow the grid.";
   const result = `${report.onScale} of ${plural(report.total, "circle")} on ${golden ? "the golden scale" : "the grid"}.`;
   return (
     <Note>
       <span className="block text-[var(--slate-12)]">{report.total > 0 ? result : without}</span>
-      {moved + (report.unit > 0 ? scale : "")}
+      {match} {report.unit > 0 ? scale : null}
     </Note>
   );
-});
+}
 
 function ProportionSection({ drawing }: { drawing: Drawing }) {
   const { system, strength, halfSteps, divisions } = useStudio((s) => s.options.proportions);
   const setProportions = useStudio((s) => s.setProportions);
   const endGesture = useStudio((s) => s.endGesture);
+  const blank = isBlank(drawing);
   return (
     <div className="space-y-4">
       <Segmented
         label="Proportion system"
         value={system}
         options={[
-          { value: "none", label: "As drawn" },
+          { value: "none", label: blank ? "Free" : "As drawn" },
           { value: "golden", label: "Golden ratio" },
           { value: "grid", label: "Grid" },
         ]}
         onChange={(value) => setProportions({ system: value })}
       />
-      {system !== "none" ? (
+      {system !== "none" && !blank ? (
         <SliderField
           label="Strength"
           value={Math.round(strength * 100)}
@@ -148,14 +172,14 @@ function ProportionSection({ drawing }: { drawing: Drawing }) {
       {system === "golden" ? (
         <SwitchField
           label="Allow half steps"
-          hint="Closer to the drawing, less strict"
+          hint={blank ? "Twice as many sizes to choose from" : "Closer to the drawing, less strict"}
           checked={halfSteps}
           onChange={(on) => setProportions({ halfSteps: on })}
         />
       ) : null}
-      {system === "grid" ? (
+      {system === "grid" || drawing.guides.modules ? (
         <SliderField
-          label="Modules across the logo"
+          label={blank ? "Grid modules" : "Modules across the logo"}
           min={8}
           max={64}
           value={divisions}
@@ -164,7 +188,7 @@ function ProportionSection({ drawing }: { drawing: Drawing }) {
           onCommit={endGesture}
         />
       ) : null}
-      <ProportionReadout run={drawing.run} />
+      <ProportionReadout drawing={drawing} />
     </div>
   );
 }
@@ -202,8 +226,10 @@ const GUIDE_GROUPS: { title: string; items: { key: Exclude<keyof GuideSettings, 
 function ConstructionSection({ drawing }: { drawing: Drawing }) {
   const setGuides = useStudio((s) => s.setGuides);
   const endGesture = useStudio((s) => s.endGesture);
-  const { guides, run } = drawing;
-  const total = Math.max(2, run.report.total);
+  const { guides, custom } = drawing;
+  // Circles the user added are always drawn, so the limit is about the others.
+  const own = new Set(custom.map((c) => c.id));
+  const total = Math.max(2, Object.values(sceneOf(drawing).model.shapes).filter((s) => s.kind === "circle" && !own.has(s.id)).length);
   const shown = Math.min(guides.maxCircles, total);
   return (
     <div className="space-y-4">
@@ -241,6 +267,7 @@ function LookSection({ drawing }: { drawing: Drawing }) {
   const theme = themeOf(style);
   // Near the theme's ink but not equal to it: this one is the user's choice and is exported.
   const ownInk = contrast(theme.background, "#ffffff") < 4 ? "#111111" : "#fafafa";
+  const blank = isBlank(drawing);
   return (
     <div className="space-y-4">
       <div role="group" aria-label="Theme" className="grid grid-cols-4 gap-2">
@@ -281,7 +308,7 @@ function LookSection({ drawing }: { drawing: Drawing }) {
       <div className="space-y-2">
         <span className="text-[13px] text-[var(--slate-12)]">Logo colour</span>
         <div className="flex items-center gap-2">
-          <div className="flex-1">
+          <div className={blank ? "hidden" : "flex-1"}>
             <Segmented
               label="Logo colour"
               value={style.logoColor ? "custom" : "upload"}
@@ -292,11 +319,11 @@ function LookSection({ drawing }: { drawing: Drawing }) {
               onChange={(value) => setStyle({ logoColor: value === "upload" ? null : ownInk })}
             />
           </div>
-          {style.logoColor ? (
-            <ColorInput label="Logo colour" value={style.logoColor} onChange={(logoColor) => setStyle({ logoColor }, true)} onCommit={endGesture} />
+          {style.logoColor || blank ? (
+            <ColorInput label="Logo colour" value={style.logoColor ?? logoColors(sceneOf(drawing).model)[0]} onChange={(logoColor) => setStyle({ logoColor }, true)} onCommit={endGesture} />
           ) : null}
         </div>
-        {isThemeInk(style.logoColor) ? <Note>Shown in this colour so it stands out here. Logo exports keep the colours of your upload.</Note> : null}
+        {isThemeInk(style.logoColor) ? <Note>{`Shown in this colour so it stands out here. Logo exports ${blank ? "are black" : "keep the colours of your upload"}.`}</Note> : null}
       </div>
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] text-[var(--slate-12)]">Grid colour</span>
@@ -337,10 +364,8 @@ function LookSection({ drawing }: { drawing: Drawing }) {
   );
 }
 
-function ShapeValues({ shape, drawing, added }: { shape: CircleShape | LineShape; drawing: Drawing; added: boolean }) {
+function ShapeValues({ shape, drawing }: { shape: CircleShape | LineShape; drawing: Drawing }) {
   const setShape = useStudio((s) => s.setShape);
-  const removeShape = useStudio((s) => s.removeShape);
-  const { options, report } = drawing.run;
   if (shape.kind === "line") {
     const degrees = (shape.angle * 180) / Math.PI;
     return (
@@ -350,118 +375,241 @@ function ShapeValues({ shape, drawing, added }: { shape: CircleShape | LineShape
       </div>
     );
   }
-  const canSnap = options.proportions.system !== "none" && report.unit > 0;
-  const onScale = canSnap && sceneOf(drawing).labels[shape.id] !== undefined;
   return (
     <div className="space-y-1.5 px-2 pb-2.5">
-      <div className="grid grid-cols-3 gap-1.5">
-        <NumberInput label="X" name="Centre X" value={shape.cx} onChange={(cx) => setShape(shape.id, { cx }, "Move circle")} />
-        <NumberInput label="Y" name="Centre Y" value={shape.cy} onChange={(cy) => setShape(shape.id, { cy }, "Move circle")} />
-        <NumberInput label="R" name="Radius" min={2} value={shape.r} onChange={(r) => setShape(shape.id, { r }, "Resize circle")} />
-      </div>
+      <CircleValues circle={shape} />
       <div className="flex gap-1.5">
-        <Button
-          variant="outline"
-          className="h-8 flex-1 text-[13px] max-[899px]:h-10"
-          disabled={!canSnap || onScale}
-          title={canSnap ? undefined : "Choose Golden ratio or Grid first"}
-          onClick={() => setShape(shape.id, { r: snapRadius(shape.r, options.proportions, report.unit) }, "Snap to scale")}
-        >
-          <Magnet />
-          {onScale ? "On the scale" : "Snap to scale"}
-        </Button>
-        {added ? (
-          <Button variant="outline" size="icon" className="max-[899px]:size-10" aria-label="Delete circle" onClick={() => removeShape(shape.id)}>
-            <Trash2 />
-          </Button>
-        ) : null}
+        <SnapButton id={shape.id} drawing={drawing} />
       </div>
     </div>
   );
 }
 
-function CirclesSection({ drawing }: { drawing: Drawing }) {
-  const selection = useStudio((s) => s.selection);
-  const hover = useStudio((s) => s.hover);
+function CircleValues({ circle }: { circle: { id: string; cx: number; cy: number; r: number } }) {
+  const setShape = useStudio((s) => s.setShape);
+  return (
+    <div className="grid grid-cols-3 gap-1.5">
+      <NumberInput label="X" name="Centre X" value={circle.cx} onChange={(cx) => setShape(circle.id, { cx }, "Move circle")} />
+      <NumberInput label="Y" name="Centre Y" value={circle.cy} onChange={(cy) => setShape(circle.id, { cy }, "Move circle")} />
+      <NumberInput label="R" name="Radius" min={2} value={circle.r} onChange={(r) => setShape(circle.id, { r }, "Resize circle")} />
+    </div>
+  );
+}
+
+function RectValues({ rect }: { rect: AddedRect }) {
+  const setShape = useStudio((s) => s.setShape);
+  const { id } = rect;
+  return (
+    <div className="grid grid-cols-3 gap-1.5">
+      <NumberInput label="X" name="Centre X" value={rect.cx} onChange={(cx) => setShape(id, { cx }, "Move rectangle")} />
+      <NumberInput label="Y" name="Centre Y" value={rect.cy} onChange={(cy) => setShape(id, { cy }, "Move rectangle")} />
+      <NumberInput label="°" name="Angle in degrees" value={(rect.angle * 180) / Math.PI} onChange={(v) => setShape(id, { angle: (v * Math.PI) / 180 }, "Turn rectangle")} />
+      <NumberInput label="W" name="Width" min={2} value={rect.width} onChange={(width) => setShape(id, { width }, "Resize rectangle")} />
+      <NumberInput label="H" name="Height" min={2} value={rect.height} onChange={(height) => setShape(id, { height }, "Resize rectangle")} />
+      <NumberInput label="R" name="Corner radius" min={0} value={cornerRadius(rect)} onChange={(radius) => setShape(id, { radius }, "Round corners")} />
+    </div>
+  );
+}
+
+function SnapButton({ id, drawing }: { id: string; drawing: Drawing }) {
+  const snapToScale = useStudio((s) => s.snapToScale);
+  const { labels, scaled } = sceneOf(drawing);
+  const onScale = scaled && labels[id] !== undefined;
+  return (
+    <Button
+      variant="outline"
+      className="h-8 flex-1 text-[13px] max-[899px]:h-10"
+      disabled={!scaled || onScale}
+      title={scaled ? undefined : "Choose Golden ratio or Grid first"}
+      onClick={() => snapToScale(id)}
+    >
+      <Magnet />
+      {onScale ? "On the scale" : "Snap to scale"}
+    </Button>
+  );
+}
+
+const ICON_BUTTON = "max-[899px]:size-10";
+
+function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
+  const setOp = useStudio((s) => s.setOp);
+  const removeShape = useStudio((s) => s.removeShape);
+  const duplicate = useStudio((s) => s.duplicate);
+  const reorder = useStudio((s) => s.reorder);
+  const place = drawing.custom.findIndex((c) => c.id === shape.id);
+  const actions = [
+    { name: "Duplicate", icon: <Copy />, run: () => duplicate(shape.id) },
+    { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => duplicate(shape.id, true) },
+    { name: "Apply earlier", icon: <ArrowUp />, run: () => reorder(shape.id, -1), off: place === 0 },
+    { name: "Apply later", icon: <ArrowDown />, run: () => reorder(shape.id, 1), off: place === drawing.custom.length - 1 },
+    { name: "Delete", icon: <Trash2 />, run: () => removeShape(shape.id) },
+  ];
+  return (
+    <div className="space-y-1.5 px-2 pb-2.5">
+      <OpSwitch value={shape.op} onChange={setOp} />
+      {shape.kind === "circle" ? <CircleValues circle={shape} /> : <RectValues rect={shape} />}
+      <div className="flex gap-1.5">
+        <SnapButton id={shape.id} drawing={drawing} />
+      </div>
+      <div className="flex justify-between gap-1.5">
+        {actions.map(({ name, icon, run, off }) => (
+          <Button key={name} variant="ghost" size="icon" className={ICON_BUTTON} aria-label={name} title={name} disabled={off} onClick={run}>
+            {icon}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const OP_NAMES: Record<AddedShape["op"], string> = { add: "Add", cut: "Cut", intersect: "Intersect", guide: "Guide" };
+
+/** One shape in the list, which unfolds into its values when it is selected. */
+function ShapeRow({
+  id,
+  icon,
+  name,
+  measure,
+  drawing,
+  children,
+}: {
+  id: string;
+  icon: React.ReactNode;
+  name: React.ReactNode;
+  measure: string;
+  drawing: Drawing;
+  children: React.ReactNode;
+}) {
+  const active = useStudio((s) => s.selection === id);
+  const hovered = useStudio((s) => s.hover === id);
   const select = useStudio((s) => s.select);
+  const setTool = useStudio((s) => s.setTool);
   const setHover = useStudio((s) => s.setHover);
   const toggleHidden = useStudio((s) => s.toggleHidden);
+  const hidden = drawing.hidden.has(id);
+  return (
+    <li
+      id={`shape-${id}`}
+      className={cn("rounded-lg", active ? "bg-[var(--slate-4)]" : hovered && "bg-[var(--slate-3)]")}
+      onPointerEnter={() => setHover(id)}
+      onPointerLeave={() => setHover(null)}
+    >
+      <div className="flex h-9 items-center max-[899px]:h-11">
+        <button
+          type="button"
+          aria-expanded={active}
+          onClick={() => {
+            setTool("select");
+            select(active ? null : id);
+          }}
+          className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg pl-2 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--lime-9)]"
+        >
+          <svg viewBox="0 0 20 20" className={cn("size-5 shrink-0", active ? "text-[var(--lime-9)]" : "text-[var(--slate-10)]")} fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden>
+            {icon}
+          </svg>
+          <span className={cn("truncate", hidden && "text-[var(--slate-10)]")}>{name}</span>
+          <span className="ml-auto font-mono text-xs whitespace-nowrap text-[var(--slate-11)]">{measure}</span>
+        </button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className={cn("mr-0.5 text-[var(--slate-11)]", ICON_BUTTON)}
+          aria-label={`${hidden ? "Show" : "Hide"} the guide of this shape, ${measure}`}
+          title={hidden ? "Show guide" : "Hide guide"}
+          aria-pressed={!hidden}
+          onClick={() => toggleHidden(id)}
+        >
+          {hidden ? <EyeOff /> : <Eye />}
+        </Button>
+      </div>
+      {active ? children : null}
+    </li>
+  );
+}
+
+const Heading = ({ children }: { children: React.ReactNode }) => <h3 className="mb-1 text-xs text-[var(--slate-11)]">{children}</h3>;
+
+function ShapesSection({ drawing }: { drawing: Drawing }) {
+  const selection = useStudio((s) => s.selection);
   const resetEdits = useStudio((s) => s.resetEdits);
   const { labels, model, scaled } = sceneOf(drawing);
-  const added = new Set(drawing.custom.map((c) => c.id));
-  const circles: CircleShape[] = [
-    ...Object.values(model.shapes).filter((s): s is CircleShape => s.kind === "circle"),
-    ...drawing.custom.map((c): CircleShape => ({ ...c, kind: "circle" })),
-  ].sort((a, b) => b.r - a.r);
-  const line = selection ? model.shapes[selection] : undefined;
+  const { custom, run } = drawing;
+  const blank = isBlank(drawing);
+  const circles = Object.values(run.model.shapes)
+    // One that has been cut away entirely is no longer part of the logo.
+    .filter((s): s is CircleShape => s.kind === "circle" && (s.id in model.shapes || s.id === selection))
+    .sort((a, b) => b.r - a.r);
+  const line = selection ? run.model.shapes[selection] : undefined;
+  const scaleName = (id: string) => (scaled ? (labels[id] ?? "Off scale") : null);
 
   return (
-    <div className="space-y-3">
-      {isEdited(drawing.run) ? (
-        <div className="flex items-center justify-between gap-3 rounded-lg bg-[var(--slate-3)] py-1.5 pr-1.5 pl-3">
-          <span className="text-xs text-[var(--slate-11)]">Outline edited by hand</span>
-          <Button variant="outline" size="sm" className="text-xs" onClick={resetEdits}>
-            Reset edits
-          </Button>
+    <div className="space-y-4">
+      <div>
+        {blank ? null : <Heading>Added by you</Heading>}
+        {custom.length === 0 ? (
+          <Note>{blank ? "Nothing here yet. Pick Circle or Rectangle and drag on the canvas." : "Draw a circle or rectangle on the canvas to add to the logo or cut into it."}</Note>
+        ) : (
+          <ul className="space-y-px">
+            {custom.map((shape) => (
+              <ShapeRow
+                key={shape.id}
+                id={shape.id}
+                drawing={drawing}
+                icon={
+                  shape.kind === "circle" ? (
+                    <circle cx={10} cy={10} r={7} fill={shape.op === "add" ? "currentColor" : "none"} strokeDasharray={shape.op === "guide" ? "2 2" : undefined} />
+                  ) : (
+                    <rect x={3} y={4.5} width={14} height={11} fill={shape.op === "add" ? "currentColor" : "none"} strokeDasharray={shape.op === "guide" ? "2 2" : undefined} />
+                  )
+                }
+                name={
+                  <>
+                    {OP_NAMES[shape.op]}
+                    {scaled && labels[shape.id] ? <span className="ml-2 text-[var(--lime-11)]">{labels[shape.id]}</span> : null}
+                  </>
+                }
+                measure={shape.kind === "circle" ? `R ${shape.r.toFixed(1)}` : `${shape.width.toFixed(0)} × ${shape.height.toFixed(0)}`}
+              >
+                <AddedValues shape={shape} drawing={drawing} />
+              </ShapeRow>
+            ))}
+          </ul>
+        )}
+      </div>
+      {blank ? null : (
+        <div>
+          <Heading>Found in your upload</Heading>
+          {isEdited(run) ? (
+            <div className="mb-2 flex items-center justify-between gap-3 rounded-lg bg-[var(--slate-3)] py-1.5 pr-1.5 pl-3">
+              <span className="text-xs text-[var(--slate-11)]">Outline edited by hand</span>
+              <Button variant="outline" size="sm" className="text-xs" onClick={resetEdits}>
+                Reset edits
+              </Button>
+            </div>
+          ) : null}
+          {line?.kind === "line" ? (
+            <div id={`shape-${line.id}`} className="mb-1 rounded-lg bg-[var(--slate-4)]">
+              <div className="flex h-9 items-center px-2 text-[13px]">Straight edge</div>
+              <ShapeValues key={line.id} shape={line} drawing={drawing} />
+            </div>
+          ) : null}
+          {circles.length === 0 ? <Note>Only straight edges. Click one on the canvas to change it.</Note> : null}
+          <ul className="space-y-px">
+            {circles.map((circle) => (
+              <ShapeRow
+                key={circle.id}
+                id={circle.id}
+                drawing={drawing}
+                icon={<circle cx={10} cy={10} r={Math.max(2, 8 * Math.sqrt(circle.r / circles[0].r))} />}
+                name={scaleName(circle.id) ?? "Circle"}
+                measure={`R ${circle.r.toFixed(1)}`}
+              >
+                <ShapeValues shape={circle} drawing={drawing} />
+              </ShapeRow>
+            ))}
+          </ul>
         </div>
-      ) : null}
-      {line?.kind === "line" ? (
-        <div id={`shape-${line.id}`} className="rounded-lg bg-[var(--slate-4)]">
-          <div className="flex h-9 items-center px-2 text-[13px]">Straight edge</div>
-          <ShapeValues key={line.id} shape={line} drawing={drawing} added={false} />
-        </div>
-      ) : null}
-      {circles.length === 0 ? <Note>This logo has only straight edges. Use Add circle to draw your own.</Note> : null}
-      <ul className="space-y-px">
-        {circles.map((circle) => {
-          const active = selection === circle.id;
-          const hidden = drawing.hidden.has(circle.id);
-          const name = labels[circle.id] ?? (scaled ? "Off scale" : added.has(circle.id) ? "Added" : "Circle");
-          return (
-            <li
-              key={circle.id}
-              id={`shape-${circle.id}`}
-              className={cn("rounded-lg", active ? "bg-[var(--slate-4)]" : hover === circle.id && "bg-[var(--slate-3)]")}
-              onPointerEnter={() => setHover(circle.id)}
-              onPointerLeave={() => setHover(null)}
-            >
-              <div className="flex h-9 items-center max-[899px]:h-11">
-                <button
-                  type="button"
-                  aria-expanded={active}
-                  onClick={() => select(active ? null : circle.id)}
-                  className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg pl-2 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--lime-9)]"
-                >
-                  <svg viewBox="0 0 20 20" className="size-5 shrink-0" aria-hidden>
-                    <circle
-                      cx={10}
-                      cy={10}
-                      r={Math.max(2, 8 * Math.sqrt(circle.r / circles[0].r))}
-                      fill="none"
-                      stroke={active ? "var(--lime-9)" : "var(--slate-10)"}
-                      strokeWidth={1.5}
-                      strokeDasharray={added.has(circle.id) ? "2 2" : undefined}
-                    />
-                  </svg>
-                  <span className={cn("truncate", hidden && "text-[var(--slate-10)]")}>{name}</span>
-                  <span className="ml-auto font-mono text-xs text-[var(--slate-11)]">R {circle.r.toFixed(1)}</span>
-                </button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="mr-0.5 text-[var(--slate-11)] max-[899px]:size-10"
-                  aria-label={`${hidden ? "Show" : "Hide"} circle with radius ${circle.r.toFixed(1)}`}
-                  aria-pressed={!hidden}
-                  onClick={() => toggleHidden(circle.id)}
-                >
-                  {hidden ? <EyeOff /> : <Eye />}
-                </Button>
-              </div>
-              {active ? <ShapeValues shape={circle} drawing={drawing} added={added.has(circle.id)} /> : null}
-            </li>
-          );
-        })}
-      </ul>
+      )}
     </div>
   );
 }
@@ -471,7 +619,7 @@ const SECTIONS = [
   { id: "proportions", title: "Proportions", Body: ProportionSection },
   { id: "construction", title: "Construction", Body: ConstructionSection },
   { id: "look", title: "Look", Body: LookSection },
-  { id: "circles", title: "Circles", Body: CirclesSection },
+  { id: "shapes", title: "Shapes", Body: ShapesSection },
 ] as const;
 
 export type SectionId = (typeof SECTIONS)[number]["id"];
@@ -483,7 +631,7 @@ interface Reveal {
 }
 
 const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing; reveal: Reveal | null }) {
-  const [open, setOpen] = useState<ReadonlySet<SectionId>>(new Set<SectionId>(["source", "proportions", "circles"]));
+  const [open, setOpen] = useState<ReadonlySet<SectionId>>(new Set<SectionId>(["source", "shapes", "proportions"]));
   /** Narrow screens show one section at a time in a sheet; null is the closed sheet. */
   const [tab, setTab] = useState<SectionId | null>("proportions");
   const [seen, setSeen] = useState(reveal);
@@ -491,8 +639,8 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
   if (reveal !== seen) {
     setSeen(reveal);
     if (reveal) {
-      setOpen(new Set(open).add("circles"));
-      setTab("circles");
+      setOpen(new Set(open).add("shapes"));
+      setTab("shapes");
     }
   }
 
@@ -500,9 +648,11 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
     if (!reveal) return;
     const row = document.getElementById(`shape-${reveal.id}`);
     row?.scrollIntoView({ block: "center" });
-    const field = row?.querySelector<HTMLInputElement>('input[aria-label="Radius"]') ?? row?.querySelector("input");
+    const field = row?.querySelector<HTMLInputElement>('input[aria-label="Radius"], input[aria-label="Width"]') ?? row?.querySelector<HTMLInputElement>("input[inputmode]");
     field?.focus({ preventScroll: true });
   }, [reveal]);
+
+  const sections = SECTIONS.filter((s) => s.id !== "source" || !isBlank(drawing));
 
   const toggle = (id: SectionId) => {
     const next = new Set(open);
@@ -516,7 +666,7 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
       className="flex min-h-0 shrink-0 flex-col border-[var(--slate-6)] bg-[var(--slate-2)] max-[899px]:rounded-t-2xl max-[899px]:border-t min-[900px]:w-80 min-[900px]:border-l"
     >
       <div className="flex shrink-0 gap-1 overflow-x-auto px-2 py-1.5 [scrollbar-width:none] min-[900px]:hidden">
-        {SECTIONS.map(({ id, title }) => (
+        {sections.map(({ id, title }) => (
           <button
             key={id}
             type="button"
@@ -529,7 +679,7 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
         ))}
       </div>
       <div className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", tab ? "max-[899px]:h-[38dvh] max-[899px]:flex-none" : "max-[899px]:hidden")}>
-        {SECTIONS.map(({ id, title, Body }) => (
+        {sections.map(({ id, title, Body }) => (
           <section key={id} className={cn("border-[var(--slate-5)] not-last:min-[900px]:border-b", tab !== id && "max-[899px]:hidden")}>
             <h2 className="max-[899px]:hidden">
               <button
@@ -554,7 +704,12 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
 
 /** Nothing but the outline differs, as during a drag on the canvas. */
 const sameSettings = (a: Drawing, b: Drawing) =>
-  a.upload === b.upload && a.style === b.style && a.guides === b.guides && a.hidden === b.hidden;
+  a.upload === b.upload &&
+  a.style === b.style &&
+  a.guides === b.guides &&
+  a.hidden === b.hidden &&
+  a.custom.length === b.custom.length &&
+  a.custom.every((shape, i) => shape.id === b.custom[i].id && shape.op === b.custom[i].op);
 
 export function Panel({ reveal }: { reveal: Reveal | null }) {
   const drawing = useStudio((s) => s.drawing);
