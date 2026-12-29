@@ -205,6 +205,103 @@ describe("clean artwork", () => {
   });
 });
 
+describe("small parts", () => {
+  const INK: [number, number, number] = [20, 20, 20];
+  /** A large disc on white with something small beside it. */
+  const besideDisc = (size: number, draw: (image: RasterImage) => void) => {
+    const image = blank(size, "#ffffff");
+    strokePolyline(image, [{ x: size * 0.4, y: size * 0.55 }, { x: size * 0.4, y: size * 0.55 }], false, size * 0.7, INK);
+    draw(image);
+    return image;
+  };
+  const dot = (image: RasterImage, x: number, y: number, width: number, color = INK) => strokePolyline(image, [{ x, y }, { x, y }], false, width, color);
+
+  it("keeps a dot a few pixels wide outside the main shape", () => {
+    const t = trace(besideDisc(1000, (image) => dot(image, 940, 100, 8)));
+    expect(pathsOf(t)).toHaveLength(2);
+    expect(t.leftOut).toBeUndefined();
+    const k = t.imageBox.width / 1000;
+    const [, { points }] = pathsOf(t);
+    const box = { x: Math.min(...points.map((p) => p.x)), width: Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x)) };
+    expect((box.x - t.imageBox.x) / k).toBeCloseTo(936, 0);
+    expect(box.width / k).toBeCloseTo(8, 0);
+  });
+
+  it("keeps a registered mark, with the letter inside its ring", () => {
+    const t = trace(
+      besideDisc(1000, (image) => {
+        const ring = Array.from({ length: 60 }, (_, i) => ({ x: 900 + 12 * Math.cos((i / 60) * Math.PI * 2), y: 120 + 12 * Math.sin((i / 60) * Math.PI * 2) }));
+        strokePolyline(image, ring, true, 2, INK);
+        strokePolyline(image, [{ x: 897, y: 126 }, { x: 897, y: 114 }, { x: 902, y: 114 }, { x: 902, y: 120 }, { x: 897, y: 120 }], false, 2, INK);
+        strokePolyline(image, [{ x: 899, y: 120 }, { x: 904, y: 126 }], false, 2, INK);
+      }),
+    );
+    // The disc, the ring's two edges, the letter and the hole in it.
+    expect(pathsOf(t)).toHaveLength(5);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("keeps the dots of small letters", () => {
+    const t = trace(
+      besideDisc(1200, (image) => {
+        for (const x of [950, 1000, 1050]) paint(image, (u, v) => Math.abs(u - x) < 2 && ((v > 600 && v < 624) || (v > 591 && v < 595)), INK);
+      }),
+    );
+    expect(pathsOf(t)).toHaveLength(7);
+  });
+
+  it("keeps a small part in its own colour", () => {
+    const image = besideDisc(1000, (it) => dot(it, 940, 100, 10, [220, 30, 40]));
+    dot(image, 400, 550, 10, [250, 200, 0]);
+    const t = trace(image);
+    expect(t.layers.map((l) => [l.color, l.paths.length]).sort()).toEqual([["#141414", 1], ["#dc1e28", 1], ["#fac800", 1]]);
+  });
+
+  it("says how many it had to leave out", () => {
+    const t = trace(besideDisc(1000, (image) => [100, 200, 300].forEach((y) => paint(image, (u, v) => Math.abs(u - 940) < 1 && Math.abs(v - y) < 1, INK))));
+    expect(pathsOf(t)).toHaveLength(1);
+    expect(t.leftOut).toBe(3);
+    expect(trace(rasterize(ringWithDot(), 300)).leftOut).toBeUndefined();
+  });
+
+  it("does not call dust on paper a part", () => {
+    const image = sketch(ringWithDot(), { size: 700 });
+    for (const [x, y] of [[60, 80], [640, 90], [350, 350], [80, 600]]) dot(image, x, y, 4, [60, 60, 60]);
+    const t = trace(image);
+    expect(t.rough).toBe(true);
+    expect(pathsOf(t)).toHaveLength(2);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("keeps a small filled dot beside a large filled shape on paper", () => {
+    const random = seeded(9);
+    const image = besideDisc(1000, (it) => dot(it, 900, 150, 26));
+    for (let i = 0; i < image.data.length; i++) if (i % 4 < 3) image.data[i] = image.data[i] * 0.85 * (1 + (random() - 0.5) * 0.08);
+    for (let y = 0; y < 1000; y++) for (let x = 0; x < 1000; x++) for (let c = 0; c < 3; c++) image.data[(y * 1000 + x) * 4 + c] *= 1 - 0.2 * (x / 1000);
+    const t = trace(image);
+    expect(t).toMatchObject({ kind: "solid", rough: true });
+    expect(pathsOf(t)).toHaveLength(2);
+  });
+});
+
+describe("reading an upload again", () => {
+  const upload = sketch(ringWithDot(), { size: 320 });
+
+  it("gives the same whatever was asked for before", () => {
+    const settings: Partial<TraceOptions>[] = [{ gapClose: 0.9 }, { kind: "solid" }, { kind: "line" }, {}];
+    const fresh = settings.map((s) => trace({ ...upload }, s));
+    for (const i of [3, 1, 2, 0, 3]) expect(trace(upload, settings[i])).toEqual(fresh[i]);
+  });
+
+  it("does not start from the pixels every time", () => {
+    const image = { ...upload };
+    trace(image);
+    // Nothing would be found in an empty image.
+    const emptied = Object.assign(image, { data: new Uint8ClampedArray(image.data.length).fill(255) });
+    expect(pathsOf(trace(emptied, { kind: "solid" })).length).toBeGreaterThan(0);
+  });
+});
+
 describe("placement on the artboard", () => {
   it("centres the artwork and says where the upload lies", () => {
     const image = rasterize(roundedSquare(150), 700);
@@ -358,6 +455,105 @@ describe("mirroring", () => {
     const forced = trace(rasterize(ringWithDot(), 300), { mirror: "on" });
     expect(forced.mirror.applied).toBe(true);
     expect(asymmetry(forced)).toBeLessThan(0.1);
+  });
+
+  describe("artwork that is not symmetric", () => {
+    /** Nothing of the left half may move, and the right half has to be its mirror image. */
+    const expectReflected = (t: TraceResult) => {
+      expect(t.mirror).toMatchObject({ applied: true, reflected: true });
+      expect(asymmetry(t)).toBeLessThan(0.1);
+      const upload = t.source!.flatMap((l) => l.paths);
+      const left = pathsOf(t).flatMap((path) => path.points.filter((p) => p.x < t.mirror.x - 2));
+      expect(left.length).toBeGreaterThan(50);
+      expect(Math.max(...left.map((p) => Math.min(...upload.map((o) => distanceTo(p, o)))))).toBeLessThan(0.5);
+    };
+
+    it("gets its left half copied over: a ring loses the bite on its right", () => {
+      const t = trace(rasterize(ringWithDot(), 300), { mirror: "on" });
+      expectReflected(t);
+      const radii = pathsOf(t).map(({ points }) => points.map((p) => dist(p, { x: 500, y: 500 })));
+      expect(radii).toHaveLength(2);
+      for (const list of radii) expect(Math.max(...list) - Math.min(...list)).toBeLessThan(1.5);
+    });
+
+    it("gets its left half copied over: an apple with a bite and a leaf, a diagonal leaf", () => {
+      const disc = (x: number, y: number, cx: number, cy: number, r: number) => Math.hypot(x - cx, y - cy) < r;
+      const apple = paint(
+        blank(600, "#ffffff"),
+        (x, y) => (disc(x, y, 300, 340, 180) && !disc(x, y, 490, 320, 70)) || (disc(x, y, 300, 60, 90) && disc(x, y, 390, 150, 90)),
+        [20, 20, 20],
+      );
+      const leaf = paint(blank(600, "#ffffff"), (x, y) => disc(x, y, 200, 400, 300) && disc(x, y, 400, 200, 300), [20, 120, 60]);
+      for (const image of [apple, leaf]) expectReflected(trace(image, { mirror: "on" }));
+      // The left half of the diagonal leaf, twice: one shape without a gap or a sliver down the middle.
+      expect(pathsOf(trace(leaf, { mirror: "on" }))).toHaveLength(1);
+    });
+
+    it("keeps every colour of the left half", () => {
+      const image = blank(400, "#ffffff");
+      paint(image, (x, y) => x > 40 && x < 180 && y > 100 && y < 300, [200, 30, 30]);
+      paint(image, (x, y) => x > 220 && x < 360 && y > 100 && y < 300, [30, 30, 200]);
+      const t = trace(image, { mirror: "on" });
+      expect(t.layers.map((l) => l.color)).toEqual(["#c81e1e"]);
+      expect(pathsOf(t)).toHaveLength(2);
+      expect(t.source!.map((l) => l.color).sort()).toEqual(["#1e1ec8", "#c81e1e"]);
+    });
+
+    it("mirrors about the body when something sticks out on one side", () => {
+      // A cup with its handle on the right.
+      const image = paint(
+        blank(600, "#ffffff"),
+        (x, y) => (x > 100 && x < 400 && y > 150 && y < 450) || (x >= 400 && x < 480 && y > 250 && y < 350),
+        [20, 20, 20],
+      );
+      const t = trace(image, { mirror: "on" });
+      expectReflected(t);
+      expect(t.bounds.width / t.bounds.height).toBeCloseTo(1, 1);
+    });
+
+    it("leaves no sliver where something on the right begins just left of the middle", () => {
+      const image = paint(
+        blank(600, "#ffffff"),
+        (x, y) => (x > 100 && x < 500 && y > 300 && y < 500) || (x > 297 && x < 420 && y > 100 && y <= 300),
+        [20, 20, 20],
+      );
+      const t = trace(image, { mirror: "on" });
+      expectReflected(t);
+      expect(t.bounds.width / t.bounds.height).toBeCloseTo(2, 1);
+      // A thin mast that stands in the middle is not a sliver.
+      const mast = paint(
+        blank(600, "#ffffff"),
+        (x, y) => (x > 100 && x < 500 && y > 400 && y < 500) || (x > 297 && x < 303 && y > 100 && y <= 400) || (x > 303 && x < 420 && y > 100 && y < 200),
+        [20, 20, 20],
+      );
+      expect(trace(mast, { mirror: "on" }).bounds.width / trace(mast, { mirror: "on" }).bounds.height).toBeCloseTo(1, 1);
+    });
+
+    it("works on sketches and on single lines", () => {
+      const ring = trace(ringSketch(), { mirror: "on" });
+      expectReflected(ring);
+      expect(pathsOf(ring)).toHaveLength(2);
+      const line = trace(sketch(lineS(), { size: 600, wobble: 3 }), { mirror: "on" });
+      expect(line.kind).toBe("line");
+      expectReflected(line);
+      // Drawn through the axis in one go, not as two strokes that touch there.
+      for (const { points, closed } of pathsOf(line)) if (!closed) for (const end of [points[0], points.at(-1)!]) expect(Math.abs(end.x - line.mirror.x)).toBeGreaterThan(5);
+    });
+
+    it("only evens out what is nearly symmetric", () => {
+      expect(tracedHeart().mirror.reflected).toBeFalsy();
+      expect(trace(heart(), { mirror: "on" }).layers).toEqual(tracedHeart().layers);
+    });
+  });
+
+  it("remembers what the upload looked like", () => {
+    const [plain, even] = [trace(heart(), { mirror: "off" }), tracedHeart()];
+    expect(plain.source).toBeUndefined();
+    // The two are placed a little differently on the artboard, so compare them where they lie on the upload.
+    const onUpload = (t: TraceResult, p: Pt) => ({ x: (p.x - t.imageBox.x) / t.imageBox.width, y: (p.y - t.imageBox.y) / t.imageBox.height });
+    const [a, b] = [plain.layers[0].paths[0], even.source![0].paths[0]];
+    expect(b.points).toHaveLength(a.points.length);
+    b.points.forEach((p, i) => expect(dist(onUpload(even, p), onUpload(plain, a.points[i]))).toBeLessThan(1e-9));
   });
 });
 

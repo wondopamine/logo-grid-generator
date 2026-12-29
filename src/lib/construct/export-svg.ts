@@ -10,7 +10,7 @@ export interface ExportInput {
   guides: GuideItem[];
   style: PresentationStyle;
   content: ExportContent;
-  /** "artboard" keeps the 1000 x 1000 frame; "artwork" crops to the logo. */
+  /** "artboard" is the whole 1000 x 1000 sheet, or more where the drawing runs past it; "artwork" crops to the logo. */
   crop: "artboard" | "artwork";
 }
 
@@ -33,6 +33,10 @@ const GROUP_NAMES: Record<GuideRole, string> = {
 
 /** Room around a cropped logo for circles to run past it, as a share of its longer side. */
 const GUIDE_MARGIN = 0.14;
+
+/** Artboard units past the edge of the artboard up to which circles are shown in full. Larger ones would leave the logo tiny. */
+const SHEET_ROOM = ARTBOARD * 0.4;
+const SHEET_MARGIN = 24;
 
 const escapeXml = (text: string) =>
   text
@@ -117,17 +121,26 @@ function guideGroup(items: GuideItem[], style: PresentationStyle): string {
   return `  <g id="construction">\n${body.join("\n")}\n  </g>`;
 }
 
-function frameOf(model: LogoModel, style: PresentationStyle, crop: ExportInput["crop"], withGuides: boolean): Box {
+/** The artboard, grown evenly on all sides until the logo and its construction circles are on it whole. */
+function sheet(bounds: Box, guides: GuideItem[]): Box {
+  const middle = ARTBOARD / 2;
+  const past = (x: number, y: number, width: number, height: number) => Math.max(middle - x, middle - y, x + width - middle, y + height - middle) - middle;
+  const circles = guides.flatMap((g) => (g.type === "circle" ? [past(g.cx - g.r, g.cy - g.r, 2 * g.r, 2 * g.r)] : []));
+  const room = Math.max(past(bounds.x, bounds.y, bounds.width, bounds.height), ...circles.filter((v) => v <= SHEET_ROOM));
+  const pad = room > 0 ? Math.ceil(room + SHEET_MARGIN) : 0;
+  return { x: -pad, y: -pad, width: ARTBOARD + 2 * pad, height: ARTBOARD + 2 * pad };
+}
+
+function frameOf(model: LogoModel, style: PresentationStyle, crop: ExportInput["crop"], guides: GuideItem[]): Box {
   const bounds = modelBounds(model);
-  if (crop === "artboard" || bounds.width <= 0 || bounds.height <= 0) {
-    return { x: 0, y: 0, width: ARTBOARD, height: ARTBOARD };
-  }
+  if (crop === "artboard") return sheet(bounds, guides);
+  if (bounds.width <= 0 || bounds.height <= 0) return { x: 0, y: 0, width: ARTBOARD, height: ARTBOARD };
   // modelBounds covers drawn lines; a tint or outline look adds its own stroke around filled layers.
   const rim = Math.max(
     0,
     ...model.layers.map((layer, i) => (layer.mode === "fill" ? logoAttributes(layer, style, i).strokeWidth / 2 : 0)),
   );
-  const pad = withGuides ? GUIDE_MARGIN * Math.max(bounds.width, bounds.height) : rim;
+  const pad = guides.length > 0 ? GUIDE_MARGIN * Math.max(bounds.width, bounds.height) : rim;
   return { x: bounds.x - pad, y: bounds.y - pad, width: bounds.width + pad * 2, height: bounds.height + pad * 2 };
 }
 
@@ -152,7 +165,7 @@ export function buildLogoSvg({ model, guides, style, content, crop }: ExportInpu
   // On its own the logo is exported finished, whatever it currently looks like under the grid.
   const logoStyle: PresentationStyle = content === "logo" ? { ...style, look: "solid" } : style;
   const withGuides = content !== "logo" && guides.length > 0;
-  const frame = frameOf(model, logoStyle, crop, withGuides);
+  const frame = frameOf(model, logoStyle, crop, withGuides ? guides : []);
 
   const parts: string[] = [];
   if (style.background) {

@@ -1,22 +1,23 @@
 "use client";
 
-import { ArrowDown, ArrowUp, ChevronDown, Copy, Eye, EyeOff, FlipHorizontal2, Magnet, PaintBucket, Trash2 } from "lucide-react";
+import { AlignCenterVertical, ArrowDown, ArrowUp, ChevronDown, Copy, CopyCheck, Eye, EyeOff, FlipHorizontal2, Magnet, Maximize2, Minimize2, PaintBucket, Trash2 } from "lucide-react";
 import { memo, useDeferredValue, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { cornerRadius } from "@/lib/construct/added";
 import type { AddedRect, AddedShape } from "@/lib/construct/combine";
 import { drift } from "@/lib/construct/drift";
+import { blocksOf, isWaiting, moveInOrder } from "@/lib/construct/groups";
 import { isEdited, type PipelineRun } from "@/lib/construct/pipeline";
 import { sceneOf } from "@/lib/construct/scene";
-import { isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
+import { chosen, chosenGroup, isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
 import { distinctCircles } from "@/lib/construct/proportions";
-import { themeOf, THEMES } from "@/lib/construct/themes";
+import { inOwnColors, themeOf, THEMES } from "@/lib/construct/themes";
 import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type LogoModel, type SourceKind } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
 import { ColorInput, Note, NumberInput, OpSwitch, Segmented, SliderField, SwitchField } from "./controls";
-import { deleteShape } from "./use-shortcuts";
+import { deleteShapes } from "./use-shortcuts";
 
 const KINDS = [
   { value: "solid", label: "Solid" },
@@ -335,7 +336,7 @@ function LookSection({ drawing }: { drawing: Drawing }) {
                 { value: "upload", label: "From upload" },
                 { value: "custom", label: "One colour" },
               ]}
-              onChange={(value) => setStyle({ logoColor: value === "upload" ? null : theme.ink })}
+              onChange={(value) => setStyle(value === "upload" ? inOwnColors(theme, logoColors(drawing.run.model)) : { logoColor: theme.ink, followsTheme: true })}
             />
           </div>
           {(style.logoColor && !style.standIn) || blank ? (
@@ -362,7 +363,7 @@ function LookSection({ drawing }: { drawing: Drawing }) {
         </div>
       </div>
       <SliderField
-        label="Line weight"
+        label="Guide line weight"
         min={0.5}
         max={4}
         step={0.25}
@@ -450,49 +451,102 @@ function SnapButton({ id, drawing }: { id: string; drawing: Drawing }) {
 
 const ICON_BUTTON = "max-[899px]:size-10";
 
+/** What can be done with one added shape or with several at once. `whole` is about the overlap they make up. */
+function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing: Drawing; whole?: boolean }) {
+  const duplicate = useStudio((s) => s.duplicate);
+  const centre = useStudio((s) => s.centre);
+  const reorder = useStudio((s) => s.reorder);
+  const stepSize = useStudio((s) => s.stepSize);
+  const gathering = useStudio((s) => s.gathering);
+  const setGathering = useStudio((s) => s.setGathering);
+  const several = ids.length > 1;
+  const [id] = ids;
+  const stuck = (direction: 1 | -1) => moveInOrder(drawing, id, direction, whole).custom === drawing.custom;
+  const actions = [
+    { name: "Duplicate", icon: <Copy />, run: () => duplicate(ids) },
+    { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => duplicate(ids, true) },
+    { name: "Put on the centre line", icon: <AlignCenterVertical />, run: () => centre(ids) },
+    ...(several
+      ? [
+          { name: "Smaller", icon: <Minimize2 />, run: () => stepSize(ids, -1) },
+          { name: "Larger", icon: <Maximize2 />, run: () => stepSize(ids, 1) },
+        ]
+      : []),
+    ...(whole || !several
+      ? [
+          { name: "Apply earlier", icon: <ArrowUp />, run: () => reorder(id, -1, whole), off: stuck(-1) },
+          { name: "Apply later", icon: <ArrowDown />, run: () => reorder(id, 1, whole), off: stuck(1) },
+        ]
+      : []),
+    { name: "Delete", icon: <Trash2 />, run: () => deleteShapes(ids) },
+  ];
+  const gather = "Select others too";
+  return (
+    <>
+      <div className="flex justify-between gap-0.5">
+        {actions.map(({ name, icon, run, ...rest }) => (
+          <Button key={name} variant="ghost" size="icon" className={cn(ICON_BUTTON, "data-disabled:opacity-50 data-disabled:hover:bg-transparent")} aria-label={name} title={name} disabled={"off" in rest && rest.off} focusableWhenDisabled onClick={run}>
+            {icon}
+          </Button>
+        ))}
+        {drawing.custom.length > ids.length ? (
+          <Button variant="ghost" size="icon" className={cn(ICON_BUTTON, "aria-pressed:bg-[var(--lime-9)] aria-pressed:text-[var(--lime-1)]")} aria-label={gather} title={`${gather} (Shift + click)`} aria-pressed={gathering} onClick={() => setGathering(!gathering)}>
+            <CopyCheck />
+          </Button>
+        ) : null}
+      </div>
+      {gathering ? <Note>Every shape you click joins the selection. Click it again to leave it out.</Note> : null}
+    </>
+  );
+}
+
+function ReleaseButton({ id }: { id: string }) {
+  const release = useStudio((s) => s.release);
+  return (
+    <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" title="Takes the overlap apart. Intersect then works on everything drawn before it." onClick={() => release(id)}>
+      Intersect the whole logo instead
+    </Button>
+  );
+}
+
+/** What an intersecting shape works on. That cannot be seen from the shape alone. */
+function IntersectNote({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
+  if (shape.op !== "intersect") return null;
+  if (isWaiting(drawing.custom, shape)) return <Note>It touches no other shape yet, so it changes nothing. Move it over one.</Note>;
+  if (!shape.group) return <Note>Keeps only what lies inside it of everything drawn before it.</Note>;
+  return <Note>Keeps only what lies inside it of the shapes in this overlap.</Note>;
+}
+
 function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
   const setOp = useStudio((s) => s.setOp);
-  const duplicate = useStudio((s) => s.duplicate);
-  const reorder = useStudio((s) => s.reorder);
-  const place = drawing.custom.findIndex((c) => c.id === shape.id);
-  const actions = [
-    { name: "Duplicate", icon: <Copy />, run: () => duplicate(shape.id) },
-    { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => duplicate(shape.id, true) },
-    { name: "Apply earlier", icon: <ArrowUp />, run: () => reorder(shape.id, -1), off: place === 0 },
-    { name: "Apply later", icon: <ArrowDown />, run: () => reorder(shape.id, 1), off: place === drawing.custom.length - 1 },
-    { name: "Delete", icon: <Trash2 />, run: () => deleteShape(shape.id) },
-  ];
   return (
     <div className="space-y-1.5 px-2 pb-2.5">
       <OpSwitch value={shape.op} onChange={setOp} />
+      <IntersectNote shape={shape} drawing={drawing} />
       {shape.kind === "circle" ? <CircleValues circle={shape} /> : <RectValues rect={shape} />}
       <div className="flex gap-1.5">
         <SnapButton id={shape.id} drawing={drawing} />
       </div>
-      <div className="flex justify-between gap-1.5">
-        {actions.map(({ name, icon, run, off }) => (
-          <Button key={name} variant="ghost" size="icon" className={cn(ICON_BUTTON, "data-disabled:opacity-50 data-disabled:hover:bg-transparent")} aria-label={name} title={name} disabled={off} focusableWhenDisabled onClick={run}>
-            {icon}
-          </Button>
-        ))}
-      </div>
+      <AddedActions ids={[shape.id]} drawing={drawing} />
     </div>
   );
 }
 
 const OP_NAMES: Record<AddedShape["op"], string> = { add: "Add", cut: "Cut", intersect: "Intersect", guide: "Guide" };
 
-/** One shape in the list, which unfolds into its values when it is selected. */
+/** One shape or overlap in the list, which unfolds when it is the one that is selected. */
 function ShapeRow({
-  id,
+  ids,
   icon,
   name,
   spoken,
   measure,
   drawing,
   children,
+  below,
 }: {
-  id: string;
+  /** Several for an overlap. */
+  ids: string[];
   icon: React.ReactNode;
   name: React.ReactNode;
   /** The same in words, with what the icon shows. */
@@ -500,18 +554,27 @@ function ShapeRow({
   measure: string;
   drawing: Drawing;
   children: React.ReactNode;
+  /** Always there, whether or not the row is unfolded. */
+  below?: React.ReactNode;
 }) {
-  const active = useStudio((s) => s.selection === id);
-  const hovered = useStudio((s) => s.hover === id);
+  const [id, ...others] = ids;
+  const selection = useStudio((s) => s.selection);
+  const also = useStudio((s) => s.also);
+  const hovered = useStudio((s) => s.hover !== null && s.hover === id && others.length === 0);
   const select = useStudio((s) => s.select);
+  const pick = useStudio((s) => s.pick);
   const setTool = useStudio((s) => s.setTool);
   const setHover = useStudio((s) => s.setHover);
   const toggleHidden = useStudio((s) => s.toggleHidden);
-  const hidden = drawing.hidden.has(id);
+  const held = chosen({ selection, also });
+  const active = held.length === ids.length && ids.every((i) => held.includes(i));
+  const partly = !active && ids.every((i) => held.includes(i));
+  const hidden = ids.every((i) => drawing.hidden.has(i));
+  const added = drawing.custom.some((c) => c.id === id);
   return (
     <li
-      id={`shape-${id}`}
-      className={cn("rounded-lg", active ? "bg-[var(--slate-4)]" : hovered && "bg-[var(--slate-3)]")}
+      id={others.length > 0 ? undefined : `shape-${id}`}
+      className={cn("rounded-lg", others.length > 0 && "border border-[var(--slate-6)]", active ? "bg-[var(--slate-4)]" : (partly || hovered) && "bg-[var(--slate-3)]")}
       onPointerEnter={() => setHover(id)}
       onPointerLeave={() => setHover(null)}
     >
@@ -519,14 +582,18 @@ function ShapeRow({
         <button
           type="button"
           aria-expanded={active}
-          aria-label={`${spoken}, ${measure}`}
-          onClick={() => {
-            setTool("select");
-            select(active ? null : id);
+          aria-label={`${spoken}, ${measure}${partly ? ", selected" : ""}`}
+          title={added ? "Shift-click to select several" : undefined}
+          onClick={(event) => {
+            const more = (event.shiftKey || useStudio.getState().gathering) && added;
+            // Choosing the tool lets go of what is selected.
+            if (!more || useStudio.getState().tool !== "select") setTool("select");
+            if (more) pick(id, true);
+            else select(active ? null : id, active ? [] : others);
           }}
           className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg pl-2 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--lime-9)]"
         >
-          <svg viewBox="0 0 20 20" className={cn("size-5 shrink-0", active ? "text-[var(--lime-9)]" : "text-[var(--slate-10)]")} fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden>
+          <svg viewBox="0 0 20 20" className={cn("size-5 shrink-0", active || partly ? "text-[var(--lime-9)]" : "text-[var(--slate-10)]")} fill="none" stroke="currentColor" strokeWidth={1.5} aria-hidden>
             {icon}
           </svg>
           <span className={cn("truncate", hidden && "text-[var(--slate-10)]")}>{name}</span>
@@ -539,13 +606,88 @@ function ShapeRow({
           aria-label={`Guide of ${spoken}, ${measure}`}
           title={hidden ? "Show guide" : "Hide guide"}
           aria-pressed={!hidden}
-          onClick={() => toggleHidden(id)}
+          onClick={() => toggleHidden(ids)}
         >
           {hidden ? <EyeOff /> : <Eye />}
         </Button>
       </div>
       {active ? children : null}
+      {below}
     </li>
+  );
+}
+
+function AddedRow({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
+  const { labels, scaled } = sceneOf(drawing);
+  const look = { fill: shape.op === "add" ? "currentColor" : "none", strokeDasharray: shape.op === "guide" ? "2 2" : undefined };
+  const label = scaled ? labels[shape.id] : undefined;
+  return (
+    <ShapeRow
+      ids={[shape.id]}
+      drawing={drawing}
+      icon={shape.kind === "circle" ? <circle cx={10} cy={10} r={7} {...look} /> : <rect x={3} y={4.5} width={14} height={11} {...look} />}
+      name={
+        <>
+          {OP_NAMES[shape.op]}
+          {label ? <span className="ml-2 text-[var(--lime-11)]">{label}</span> : null}
+        </>
+      }
+      spoken={[shape.kind === "circle" ? "Circle" : "Rectangle", OP_NAMES[shape.op], label].filter(Boolean).join(", ")}
+      measure={shape.kind === "circle" ? `R ${shape.r.toFixed(1)}` : `${tenths(shape.width)} × ${tenths(shape.height)}`}
+    >
+      <AddedValues shape={shape} drawing={drawing} />
+    </ShapeRow>
+  );
+}
+
+/** Shapes of which only a common part is kept, as one entry of the list with its shapes in it. */
+function OverlapRow({ shapes, drawing }: { shapes: AddedShape[]; drawing: Drawing }) {
+  const setOp = useStudio((s) => s.setOp);
+  const ids = shapes.map((s) => s.id);
+  const op = drawing.groups[shapes[0].group!] ?? "add";
+  const name = op === "add" ? "Overlap" : `${OP_NAMES[op]} overlap`;
+  return (
+    <ShapeRow
+      ids={ids}
+      drawing={drawing}
+      icon={
+        <>
+          <path d="M10 5.5a6 6 0 0 1 0 9a6 6 0 0 1 0-9" fill={op === "add" ? "currentColor" : "none"} />
+          <circle cx={7} cy={10} r={5.4} strokeOpacity={0.6} />
+          <circle cx={13} cy={10} r={5.4} strokeOpacity={0.6} />
+        </>
+      }
+      name={name}
+      spoken={name}
+      measure={plural(shapes.length, "shape")}
+      below={
+        <ul className="space-y-px pb-1 pl-2.5">
+          {shapes.map((shape) => (
+            <AddedRow key={shape.id} shape={shape} drawing={drawing} />
+          ))}
+        </ul>
+      }
+    >
+      <div className="space-y-1.5 px-2 pb-2.5">
+        <OpSwitch value={op} whole onChange={setOp} />
+        <AddedActions ids={ids} drawing={drawing} whole />
+        <ReleaseButton id={ids[0]} />
+      </div>
+    </ShapeRow>
+  );
+}
+
+/** Several shapes that are selected without being one entry of the list. */
+function TogetherBox({ drawing }: { drawing: Drawing }) {
+  const selection = useStudio((s) => s.selection);
+  const also = useStudio((s) => s.also);
+  const ids = chosen({ selection, also });
+  if (ids.length < 2 || chosenGroup(drawing, ids)) return null;
+  return (
+    <div className="mb-2 space-y-1 rounded-lg bg-[var(--slate-4)] p-2">
+      <span className="text-[13px] text-[var(--slate-12)]">{ids.length} shapes selected</span>
+      <AddedActions ids={ids} drawing={drawing} />
+    </div>
   );
 }
 
@@ -571,32 +713,14 @@ function ShapesSection({ drawing }: { drawing: Drawing }) {
         {custom.length === 0 ? (
           <Note>{blank ? "Nothing here yet. Pick Circle or Rectangle and drag on the canvas." : "Draw a circle or rectangle on the canvas to add to the logo or cut into it."}</Note>
         ) : (
-          <ul className="space-y-px">
-            {custom.map((shape) => (
-              <ShapeRow
-                key={shape.id}
-                id={shape.id}
-                drawing={drawing}
-                icon={
-                  shape.kind === "circle" ? (
-                    <circle cx={10} cy={10} r={7} fill={shape.op === "add" ? "currentColor" : "none"} strokeDasharray={shape.op === "guide" ? "2 2" : undefined} />
-                  ) : (
-                    <rect x={3} y={4.5} width={14} height={11} fill={shape.op === "add" ? "currentColor" : "none"} strokeDasharray={shape.op === "guide" ? "2 2" : undefined} />
-                  )
-                }
-                name={
-                  <>
-                    {OP_NAMES[shape.op]}
-                    {scaled && labels[shape.id] ? <span className="ml-2 text-[var(--lime-11)]">{labels[shape.id]}</span> : null}
-                  </>
-                }
-                spoken={[shape.kind === "circle" ? "Circle" : "Rectangle", OP_NAMES[shape.op], scaled && labels[shape.id]].filter(Boolean).join(", ")}
-                measure={shape.kind === "circle" ? `R ${shape.r.toFixed(1)}` : `${tenths(shape.width)} × ${tenths(shape.height)}`}
-              >
-                <AddedValues shape={shape} drawing={drawing} />
-              </ShapeRow>
-            ))}
-          </ul>
+          <>
+            <TogetherBox drawing={drawing} />
+            <ul className="space-y-px">
+              {blocksOf(custom).map((block) =>
+                block.length > 1 ? <OverlapRow key={block[0].group} shapes={block} drawing={drawing} /> : <AddedRow key={block[0].id} shape={block[0]} drawing={drawing} />,
+              )}
+            </ul>
+          </>
         )}
       </div>
       {blank ? null : (
@@ -621,7 +745,7 @@ function ShapesSection({ drawing }: { drawing: Drawing }) {
             {circles.map((circle) => (
               <ShapeRow
                 key={circle.id}
-                id={circle.id}
+                ids={[circle.id]}
                 drawing={drawing}
                 icon={<circle cx={10} cy={10} r={Math.max(2, 8 * Math.sqrt(circle.r / circles[0].r))} />}
                 name={scaleName(circle.id) ?? "Circle"}
@@ -733,7 +857,8 @@ const sameSettings = (a: Drawing, b: Drawing) =>
   a.guides === b.guides &&
   a.hidden === b.hidden &&
   a.custom.length === b.custom.length &&
-  a.custom.every((shape, i) => shape.id === b.custom[i].id && shape.op === b.custom[i].op);
+  a.groups === b.groups &&
+  a.custom.every((shape, i) => shape.id === b.custom[i].id && shape.op === b.custom[i].op && shape.group === b.custom[i].group);
 
 export function Panel({ reveal }: { reveal: Reveal | null }) {
   const drawing = useStudio((s) => s.drawing);

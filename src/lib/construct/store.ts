@@ -1,13 +1,16 @@
 /** Everything the editor knows, and the history of the drawing. */
 import { create } from "zustand";
-import { ARTWORK_SIZE, PHI, TraceError } from "./types";
-import { addedId, asCircle, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
-import { NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
+import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
+import { asCircle, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
+import { combineShapes, NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
+import { clamp } from "./geometry";
+import { blockOf, freeId, isWaiting, moveInOrder, settleIntersect, tidy, ungroup, withCopies, without, type Stack } from "./groups";
 import { DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
+import { modelBounds } from "./path";
 import { reshape } from "./reshape";
-import { nearestStep } from "./scale";
+import { EXACT, goldenStep, nearestStep } from "./scale";
 import { centreOf } from "./scene";
 import { applyTheme, defaultStyle, THEMES } from "./themes";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
@@ -18,6 +21,7 @@ import type {
   PresentationStyle,
   ProportionOptions,
   RasterImage,
+  Shape,
   ShapePatch,
   TraceOptions,
 } from "./types";
@@ -31,11 +35,9 @@ export interface Upload {
 }
 
 /** The undoable part of the state. */
-export interface Drawing {
+export interface Drawing extends Stack {
   upload: Upload;
   run: PipelineRun;
-  /** Shapes the user added, in the order they are applied to the logo. */
-  custom: AddedShape[];
   /** Shapes whose guides are switched off. */
   hidden: ReadonlySet<string>;
   guides: GuideSettings;
@@ -49,6 +51,8 @@ interface Entry {
 
 interface Gesture {
   label: string;
+  /** What is changed, if that is one shape or a few. */
+  about: string;
   before: Drawing;
   /** The outline as it was when this drag or key press began. */
   origin: LogoModel;
@@ -69,7 +73,10 @@ export type DrawTool = "circle" | "rect";
 export type Tool = "select" | "regions" | DrawTool;
 
 /** An added shape before it has a name. */
-export type NewShape = AddedShape extends infer S ? (S extends AddedShape ? Omit<S, "id" | "op"> : never) : never;
+export type NewShape = AddedShape extends infer S ? (S extends AddedShape ? Omit<S, "id" | "op" | "group"> : never) : never;
+
+/** Added shape id -> what changes about it. */
+export type AddedPatches = Readonly<Record<string, AddedPatch>>;
 
 export interface StudioState {
   drawing: Drawing | null;
@@ -82,6 +89,10 @@ export interface StudioState {
   past: Entry[];
   future: Entry[];
   selection: string | null;
+  /** Added shapes that are selected together with `selection`. */
+  also: readonly string[];
+  /** Every click adds to the selection, for hands without a Shift key. */
+  gathering: boolean;
   hover: string | null;
   tool: Tool;
   /** What the next shape does to the logo. */
@@ -106,23 +117,32 @@ export interface StudioState {
   cancelGesture: () => void;
   /** Returns false when the outline could not follow. */
   dragShape: (id: string, patch: ShapePatch | AddedPatch) => boolean;
+  /** The same for several added shapes at once. */
+  dragShapes: (patches: AddedPatches) => void;
   setShape: (id: string, patch: ShapePatch | AddedPatch, label: string) => void;
-  stepRadius: (id: string, direction: 1 | -1) => void;
+  setShapes: (patches: AddedPatches, label: string) => void;
+  /** A circle goes to the next size. Several shapes grow or shrink together. */
+  stepSize: (ids: Ids, direction: 1 | -1) => void;
 
   /** Adds a shape that does what `op` says and selects it. Part of the open gesture, if there is one. */
   addShape: (shape: NewShape) => string | null;
   /** Adds a circle with its radius on the scale. */
   addCircle: (at: { x: number; y: number }, r: number) => void;
-  /** What a shape does to the logo: the selected one if the user added it, and every one drawn from now on. */
+  /** What a shape does to the logo: the selected one or group if the user added it, and every one drawn from now on. */
   setOp: (op: AddedOp) => void;
+  /** Takes the overlap apart that `id` belongs to, so that its intersecting shapes work on the whole logo. */
+  release: (id: string) => void;
   snapToScale: (id: string) => void;
   /** With `mirrored`, the copy lands on the other side of the centre line. */
-  duplicate: (id: string, mirrored?: boolean) => void;
-  /** Later shapes act on what the earlier ones left. */
-  reorder: (id: string, direction: 1 | -1) => void;
-  /** Deletes an added circle, or hides one the logo is built from. */
-  removeShape: (id: string) => void;
-  toggleHidden: (id: string) => void;
+  duplicate: (ids: Ids, mirrored?: boolean) => void;
+  /** Moves shapes sideways until what is left of them sits on the centre line. */
+  centre: (ids: Ids) => void;
+  /** Later shapes act on what the earlier ones left. `whole` moves the group that `id` belongs to. */
+  reorder: (id: string, direction: 1 | -1, whole?: boolean) => void;
+  /** Deletes added shapes, or hides a circle the logo is built from. */
+  removeShape: (ids: Ids) => void;
+  /** Hides the guides of these shapes, or shows them if all of them are hidden. */
+  toggleHidden: (ids: Ids) => void;
   setGuides: (patch: Partial<GuideSettings>, live?: boolean) => void;
   setStyle: (patch: Partial<PresentationStyle>, live?: boolean) => void;
   setTheme: (id: string) => void;
@@ -130,8 +150,11 @@ export interface StudioState {
   undo: () => void;
   redo: () => void;
 
-  select: (id: string | null) => void;
+  select: (id: string | null, also?: readonly string[]) => void;
+  /** A click on a shape. The first one on a group takes all of it, the next one the shape itself. `more` adds to the selection or takes away from it. */
+  pick: (id: string | null, more?: boolean) => void;
   setHover: (id: string | null) => void;
+  setGathering: (gathering: boolean) => void;
   setTool: (tool: Tool) => void;
   setSnapping: (snapping: boolean) => void;
   setOriginal: (opacity: number) => void;
@@ -140,15 +163,26 @@ export interface StudioState {
   dismissNotice: () => void;
 }
 
+type Ids = string | readonly string[];
+
 const HISTORY_LIMIT = 200;
 /** Repeated key presses and slider nudges this close together count as one step. */
 const MERGE_MS = 800;
 const MIN_RADIUS = 2;
+/** Bounds for what is typed. Beyond them there is nothing to see, only work for the browser. */
+const FARTHEST = 5 * ARTBOARD;
+const LARGEST = 10 * ARTBOARD;
 const ORIGINAL_UNDER_SKETCH = 0.3;
 /** Far enough for a copy to be seen beside its original. */
 const COPY_OFFSET = 20;
+/** Artboard units. Less than any readout shows. */
+const UNSEEN = 1e-3;
+/** How far a circle may shift and still be taken for the same one. */
+const SAME_PLACE = 8;
+/** How much several shapes grow or shrink at a time when there is no scale to go by. */
+const FREE_STEP = 1.05;
 
-const STYLE_LABELS: Record<Exclude<keyof PresentationStyle, "standIn">, string> = {
+const STYLE_LABELS: Record<Exclude<keyof PresentationStyle, "standIn" | "followsTheme">, string> = {
   background: "Change background",
   gridColor: "Change grid colour",
   logoColor: "Change logo colour",
@@ -176,13 +210,76 @@ export function findCircle(drawing: Drawing, id: string): CircleShape | null {
   return shape?.kind === "circle" ? shape : null;
 }
 
-const exists = (drawing: Drawing, id: string | null) =>
-  id !== null && (id in drawing.run.model.shapes || drawing.custom.some((c) => c.id === id));
+const exists = (drawing: Drawing, id: string) => id in drawing.run.model.shapes || drawing.custom.some((c) => c.id === id);
+
+/** Everything that is selected, the shape that leads first. */
+export const chosen = ({ selection, also }: Pick<StudioState, "selection" | "also">): string[] => (selection === null ? [] : [selection, ...also]);
+
+/** The group that is selected as a whole, and nothing else with it. */
+export function chosenGroup(drawing: Drawing, ids: readonly string[]): string | null {
+  if (ids.length < 2) return null;
+  const block = blockOf(drawing.custom, ids[0]);
+  return block.length === ids.length && block.every((s) => ids.includes(s.id)) ? (block[0].group ?? null) : null;
+}
+
+/** A circle that mirror symmetry holds on the centre line. It cannot move sideways. */
+export const isOnAxis = ({ run }: Drawing, id: string): boolean => run.model.mirrorX !== null && run.model.pairs.some(([a, b]) => a === id && b === id);
+
+/** Sizes and places that make sense, whatever was asked for. */
+function limited<P extends object>(patch: P): P {
+  const limits: Record<string, [number, number]> = {
+    ...Object.fromEntries(["cx", "cy", "offset"].map((key) => [key, [-FARTHEST, FARTHEST]])),
+    ...Object.fromEntries(["r", "width", "height", "radius"].map((key) => [key, [0, LARGEST]])),
+  };
+  return Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, limits[key] && value !== undefined ? clamp(value, ...limits[key]) : value])) as P;
+}
+
+/** Whether two pieces of plain data say the same, up to what no one could see. */
+function alike(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number") return Math.abs(a - b) < UNSEEN;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (a instanceof Set && b instanceof Set) return a.size === b.size && [...a].every((v) => b.has(v));
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => k in b && alike(a[k as keyof typeof a], b[k as keyof typeof b]));
+}
+
+const isSame = (a: Drawing, b: Drawing): boolean =>
+  a.upload === b.upload &&
+  (["custom", "groups", "hidden", "guides", "style"] as const).every((part) => alike(a[part], b[part])) &&
+  alike(a.run.options, b.run.options) &&
+  alike(a.run.model, b.run.model);
+
+/** The shape of `after` that took the place of `shape` when the upload was read again, if one did. */
+function successor(shape: Shape | undefined, after: LogoModel): string[] {
+  if (!shape) return [];
+  const apart = (other: Shape): number => {
+    if (shape.kind === "circle" && other.kind === "circle") return Math.max(Math.hypot(shape.cx - other.cx, shape.cy - other.cy), Math.abs(shape.r - other.r));
+    if (shape.kind === "line" && other.kind === "line") return Math.max(Math.abs(shape.offset - other.offset), Math.abs(shape.angle - other.angle) * SAME_PLACE);
+    return Infinity;
+  };
+  const near = Object.values(after.shapes).map((s) => ({ id: s.id, d: apart(s) })).sort((a, b) => a.d - b.d)[0];
+  return near && near.d < SAME_PLACE ? [near.id] : [];
+}
 
 /** Something that reads the upload again starts from a fresh outline. */
 const EDITS_LOST = "This reads your upload again, so the changes you made to its outline are gone. Undo brings them back.";
 
 const round = (v: number) => Math.round(v * 10) / 10;
+
+function middleOf(shapes: AddedShape[]): { x: number; y: number } {
+  // A turned rectangle reaches no further than its corners.
+  const reach = (s: AddedShape) => (s.kind === "circle" ? s.r : Math.hypot(s.width, s.height) / 2);
+  const middle = (at: (s: AddedShape) => number) => (Math.min(...shapes.map((s) => at(s) - reach(s))) + Math.max(...shapes.map((s) => at(s) + reach(s)))) / 2;
+  return { x: middle((s) => s.cx), y: middle((s) => s.cy) };
+}
+
+/** Halfway between the left and right end of what these shapes draw, or of the shapes themselves when they draw nothing. */
+function inkMiddle(shapes: AddedShape[], { groups }: Drawing): number {
+  const kept = combineShapes({ shapes: {}, layers: [], mirrorX: null, pairs: [] }, shapes, { strokes: "outline", groups });
+  const { x, width } = modelBounds(kept);
+  return width > 0 ? x + width / 2 : middleOf(shapes).x;
+}
 
 /** Lets the browser draw the busy state before the main thread is taken up. */
 function afterPaint(run: () => void, wait = 0): () => void {
@@ -211,6 +308,7 @@ function firstDrawing(upload: Upload): Drawing {
     upload,
     run,
     custom: [],
+    groups: {},
     hidden: new Set(),
     guides: DEFAULT_GUIDES,
     style: defaultStyle(logoColors(run.model), rough ? "tint" : "solid"),
@@ -222,6 +320,7 @@ function blankDrawing(): Drawing {
     upload: { name: "Untitled", image: null, url: "" },
     run: runPipeline(null, { ...START_OPTIONS, proportions: { ...DEFAULT_PROPORTIONS, system: "golden" } }),
     custom: [],
+    groups: {},
     hidden: new Set(),
     guides: { ...DEFAULT_GUIDES, modules: true },
     style: defaultStyle([NEW_LAYER_COLOR], "solid"),
@@ -232,7 +331,7 @@ export const useStudio = create<StudioState>()((set, get) => {
   let gesture: Gesture | null = null;
   let cancelRun: (() => void) | null = null;
   let lastCost = 0;
-  let lastStep = { label: "", at: 0 };
+  let lastStep = { label: "", about: "", at: 0 };
   let opening = 0;
 
   const patchDrawing = (patch: Partial<Drawing>) => {
@@ -240,9 +339,15 @@ export const useStudio = create<StudioState>()((set, get) => {
     if (drawing) set({ drawing: { ...drawing, ...patch } });
   };
 
-  const remember = (label: string, before: Drawing, repeats = false) => {
+  /** What is still selected once `drawing` is on screen. */
+  const selectedIn = (drawing: Drawing): Pick<StudioState, "selection" | "also"> => {
+    const [selection = null, ...also] = chosen(get()).filter((id) => exists(drawing, id));
+    return { selection, also };
+  };
+
+  const remember = (label: string, before: Drawing, about = "", repeats = false) => {
     set((s) => ({ past: [...s.past, { label, drawing: before }].slice(-HISTORY_LIMIT), future: [] }));
-    lastStep = { label: repeats ? label : "", at: Date.now() };
+    lastStep = { label: repeats ? label : "", about, at: Date.now() };
   };
 
   const closeGesture = () => {
@@ -250,22 +355,31 @@ export const useStudio = create<StudioState>()((set, get) => {
     gesture = null;
     const { drawing } = get();
     if (!open || !drawing || drawing === open.before) return;
+    // Back where it began: nothing happened, and undo should not say so.
+    if (isSame(drawing, open.before)) {
+      set({ drawing: open.before });
+      return;
+    }
     if (open.reshaped) patchDrawing({ run: adoptEdit(drawing.run, drawing.run.model) });
-    remember(open.label, open.before, open.repeats);
+    remember(open.label, open.before, open.about, open.repeats);
   };
 
   /** Bring the drawing up to date with the options. On failure the options go back to what is on screen. */
   const recompute = () => {
     cancelRun?.();
     cancelRun = null;
-    const { drawing, options, selection } = get();
+    const { drawing, options, selection, also } = get();
     if (!drawing) return;
     const started = performance.now();
     try {
       const run = runPipeline(drawing.upload.image, options, drawing.run);
-      const next = { ...drawing, run };
+      const anew = run.fit !== drawing.run.fit;
+      // Reading the upload again names its circles anew, so what was said about one goes to the circle in its place.
+      const follow = (id: string) => (anew && id in drawing.run.model.shapes ? successor(drawing.run.model.shapes[id], run.model) : [id]);
+      const next = { ...drawing, run, hidden: anew ? new Set([...drawing.hidden].flatMap(follow)) : drawing.hidden };
       const lost = isEdited((gesture?.before ?? drawing).run) && !isEdited(run);
-      set({ drawing: next, busy: null, notice: lost ? { text: EDITS_LOST, tone: "info" } : null, selection: exists(next, selection) ? selection : null });
+      set({ drawing: next, busy: null, notice: lost ? { text: EDITS_LOST, tone: "info" } : null, selection: selection && (follow(selection)[0] ?? null), also: selection ? also : [] });
+      set(selectedIn(next));
     } catch (error) {
       set({
         options: drawing.run.options,
@@ -287,18 +401,18 @@ export const useStudio = create<StudioState>()((set, get) => {
     closeGesture();
   };
 
-  const begin = (label: string, merge = false) => {
-    if (gesture && !gesture.closing && gesture.label === label) return;
+  const begin = (label: string, about = "", merge = false) => {
+    if (gesture && !gesture.closing && gesture.label === label && gesture.about === about) return;
     settle();
     const { drawing, past } = get();
     if (!drawing) return;
     let before = drawing;
     const last = past[past.length - 1];
-    if (merge && last?.label === label && lastStep.label === label && Date.now() - lastStep.at < MERGE_MS) {
+    if (merge && last?.label === label && lastStep.label === label && lastStep.about === about && Date.now() - lastStep.at < MERGE_MS) {
       before = last.drawing;
       set({ past: past.slice(0, -1) });
     }
-    gesture = { label, before, origin: drawing.run.model, reshaped: false, repeats: merge, closing: false };
+    gesture = { label, about, before, origin: drawing.run.model, reshaped: false, repeats: merge, closing: false };
   };
 
   const end = () => {
@@ -307,10 +421,10 @@ export const useStudio = create<StudioState>()((set, get) => {
     else closeGesture();
   };
 
-  const change = (label: string, live: boolean, apply: () => void) => {
+  const change = (label: string, live: boolean, apply: () => void, about = "") => {
     if (!get().drawing) return;
     // Only sliders and repeated keys run together. Two switches flipped in a row are two steps.
-    begin(label, live);
+    begin(label, about, live);
     apply();
     if (!live) end();
   };
@@ -327,21 +441,36 @@ export const useStudio = create<StudioState>()((set, get) => {
 
   const travel = (from: "past" | "future", verb: string) => {
     if (gesture) settle();
-    const { drawing, selection } = get();
+    const { drawing } = get();
     const stack = get()[from];
     const entry = stack[stack.length - 1];
     if (!drawing || !entry) return;
-    lastStep = { label: "", at: 0 };
+    lastStep = { label: "", about: "", at: 0 };
     const other = from === "past" ? "future" : "past";
     set((s) => ({
       ...({ [from]: stack.slice(0, -1), [other]: [...s[other], { label: entry.label, drawing }] } as Pick<StudioState, "past" | "future">),
       drawing: entry.drawing,
       options: entry.drawing.run.options,
-      selection: exists(entry.drawing, selection) ? selection : null,
+      ...selectedIn(entry.drawing),
       hover: null,
       notice: null,
       status: `${verb}: ${entry.label}`,
     }));
+  };
+
+  const moveAdded = (patches: AddedPatches) => {
+    const { drawing } = get();
+    if (!drawing || !gesture) return;
+    const custom = drawing.custom.map((c) => (patches[c.id] ? patchAdded(c, limited(patches[c.id])) : c));
+    const [id, ...others] = Object.keys(patches);
+    const shape = custom.find((c) => c.id === id);
+    const old = findAdded(gesture.before, id);
+    // An intersecting shape looks for what it works on while it is drawn, and for as long as it has not found anything.
+    if (others.length === 0 && shape?.op === "intersect" && (!old || isWaiting(gesture.before.custom, old))) {
+      const { custom: start, groups } = gesture.before;
+      const list = old ? start.map((c) => (c.id === id ? shape : c)) : [...start, shape];
+      patchDrawing(settleIntersect({ custom: list, groups }, id, drawing.run.model));
+    } else patchDrawing({ custom });
   };
 
   /** One hand edit, applied to the model on screen. */
@@ -349,36 +478,26 @@ export const useStudio = create<StudioState>()((set, get) => {
     const { drawing } = get();
     if (!drawing || !gesture) return false;
     if (findAdded(drawing, id)) {
-      patchDrawing({ custom: drawing.custom.map((c) => (c.id === id ? patchAdded(c, patch) : c)) });
+      moveAdded({ [id]: patch as AddedPatch });
       return true;
     }
-    const result = reshape(gesture.origin, drawing.run.model, id, patch as ShapePatch);
+    const result = reshape(gesture.origin, drawing.run.model, id, limited(patch as ShapePatch));
     if (result.model !== drawing.run.model) {
       gesture.reshaped = true;
-      patchDrawing({ run: relabel(drawing.run, result.model) });
+      const run = relabel(drawing.run, result.model);
+      patchDrawing({ run: { ...run, base: { ...run.base, model: result.model } } });
     }
     return result.ok;
   };
 
-  const freeId = (drawing: Drawing): string => {
-    let n = 1;
-    while (findAdded(drawing, addedId(n))) n++;
-    return addedId(n);
-  };
-
-  /** Put `shape` after `after`, or last, and select it. */
-  const insert = (label: string, shape: AddedShape, after?: string) => {
-    const place = () => {
-      const { custom } = get().drawing!;
-      const at = after ? custom.findIndex((c) => c.id === after) + 1 : custom.length;
-      patchDrawing({ custom: [...custom.slice(0, at), shape, ...custom.slice(at)] });
-    };
-    if (gesture && !gesture.closing) place();
-    else change(label, false, place);
-    set({ selection: shape.id, hover: null, tool: "select" });
-  };
-
   const nameOf = (shape: AddedShape) => (shape.kind === "circle" ? "circle" : "rectangle");
+
+  /** The added shapes among `ids`, and what to call them together. */
+  const addedAmong = (drawing: Drawing, ids: Ids): { shapes: AddedShape[]; name: string } => {
+    const wanted = new Set([ids].flat());
+    const shapes = drawing.custom.filter((c) => wanted.has(c.id));
+    return { shapes, name: shapes.length === 1 ? nameOf(shapes[0]) : chosenGroup(drawing, shapes.map((s) => s.id)) ? "overlap" : "shapes" };
+  };
 
   return {
     drawing: null,
@@ -389,6 +508,8 @@ export const useStudio = create<StudioState>()((set, get) => {
     past: [],
     future: [],
     selection: null,
+    also: [],
+    gathering: false,
     hover: null,
     tool: "select",
     op: "add",
@@ -408,6 +529,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         busy: null,
         notice: null,
         selection: null,
+        also: [],
         hover: null,
         tool: "circle",
         op: "add",
@@ -432,6 +554,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           options: next.run.options,
           busy: null,
           selection: null,
+          also: [],
           hover: null,
           tool: "select",
           original: next.run.trace.rough ? ORIGINAL_UNDER_SKETCH : 0,
@@ -488,23 +611,51 @@ export const useStudio = create<StudioState>()((set, get) => {
       gesture = null;
       cancelRun?.();
       cancelRun = null;
-      const { selection } = get();
-      set({ drawing: before, options: before.run.options, busy: null, selection: exists(before, selection) ? selection : null });
+      set({ drawing: before, options: before.run.options, busy: null, ...selectedIn(before) });
     },
     dragShape: move,
+    dragShapes: moveAdded,
     setShape: (id, patch, label) => {
-      change(label, true, () => {
-        if (!move(id, patch)) {
-          set({ notice: { tone: "info", text: "The outline can't stretch that far, so the circle stopped where it still holds together." } });
-        } else if (get().notice?.tone === "info") {
-          set({ notice: null });
-        }
-      });
+      const { drawing } = get();
+      if (!drawing) return;
+      const thing = findCircle(drawing, id) ? "circle" : "edge";
+      const held = "cx" in patch && patch.cx !== undefined && isOnAxis(drawing, id) && Math.abs(patch.cx - drawing.run.model.mirrorX!) > EXACT;
+      const apply = () => {
+        const ok = move(id, patch);
+        if (held) set({ notice: { tone: "info", text: "Mirror keeps this circle on the centre line. It can only move up and down." } });
+        else if (!ok) set({ notice: { tone: "info", text: `The outline can't stretch that far, so the ${thing} stopped where it still holds together.` } });
+        else if (get().notice?.tone === "info") set({ notice: null });
+      };
+      change(label, true, apply, id);
       end();
     },
-    stepRadius: (id, direction) => {
-      const { drawing, options, setShape } = get();
-      const circle = drawing && findCircle(drawing, id);
+    setShapes: (patches, label) => {
+      change(label, true, () => moveAdded(patches), Object.keys(patches).join(" "));
+      end();
+    },
+    stepSize: (ids, direction) => {
+      const { drawing, options, setShape, setShapes } = get();
+      if (!drawing) return;
+      const { shapes } = addedAmong(drawing, ids);
+      if (shapes.length > 1) {
+        const { system } = options.proportions;
+        if (system === "grid") {
+          set({ notice: { tone: "info", text: "On the grid, shapes can only be resized one at a time: growing together would take them off it." } });
+          return;
+        }
+        const factor = (system === "golden" ? PHI ** goldenStep(options.proportions) : FREE_STEP) ** direction;
+        const middle = middleOf(shapes);
+        if (shapes.some((s) => (s.kind === "circle" ? s.r : Math.min(s.width, s.height)) * factor < MIN_RADIUS)) return;
+        const grown = (s: AddedShape): AddedPatch => ({
+          cx: middle.x + (s.cx - middle.x) * factor,
+          cy: middle.y + (s.cy - middle.y) * factor,
+          ...(s.kind === "circle" ? { r: s.r * factor } : { width: s.width * factor, height: s.height * factor, radius: s.radius * factor }),
+        });
+        setShapes(Object.fromEntries(shapes.map((s) => [s.id, grown(s)])), "Resize shapes");
+        return;
+      }
+      const [id] = [ids].flat();
+      const circle = findCircle(drawing, id);
       if (!circle) return;
       const { unit } = drawing.run.report;
       let r = Math.max(MIN_RADIUS, circle.r + direction);
@@ -524,8 +675,14 @@ export const useStudio = create<StudioState>()((set, get) => {
     addShape: (added) => {
       const { drawing, op } = get();
       if (!drawing) return null;
-      const shape: AddedShape = { ...added, id: freeId(drawing), op };
-      insert(`Add ${nameOf(shape)}`, shape);
+      const shape: AddedShape = { ...added, id: freeId(drawing.custom), op };
+      const place = () => {
+        const { custom, groups, run } = get().drawing!;
+        patchDrawing(settleIntersect({ custom: [...custom, shape], groups }, shape.id, run.model));
+      };
+      if (gesture && !gesture.closing) place();
+      else change(`Add ${nameOf(shape)}`, false, place);
+      set({ selection: shape.id, also: [], hover: null, tool: "select" });
       set({ status: `${shape.kind === "circle" ? "Circle" : "Rectangle"} added` });
       return shape.id;
     },
@@ -538,12 +695,28 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
     setOp: (op) => {
       const { drawing, selection } = get();
+      const ids = chosen(get());
+      const group = drawing && chosenGroup(drawing, ids);
+      if (group) {
+        const { [group]: old = "add", ...others } = drawing.groups;
+        if (old !== op) change("Change what an overlap does", false, () => patchDrawing({ groups: op === "add" ? others : { ...others, [group]: op } }));
+        return;
+      }
       set({ op });
-      const shape = drawing && findAdded(drawing, selection);
+      const shape = drawing && ids.length === 1 && findAdded(drawing, selection);
       if (!shape || shape.op === op) return;
-      change("Change what a shape does", false, () =>
-        patchDrawing({ custom: get().drawing!.custom.map((c) => (c.id === shape.id ? { ...c, op } : c)) }),
-      );
+      change("Change what a shape does", false, () => {
+        const { custom, groups, run } = get().drawing!;
+        const stack = { custom: custom.map((c) => (c.id === shape.id ? { ...c, op } : c)), groups };
+        // Within a group it already has something to work on.
+        patchDrawing(op === "intersect" && !shape.group ? settleIntersect(stack, shape.id, run.model) : tidy(stack));
+      });
+    },
+    release: (id) => {
+      const { drawing } = get();
+      if (!drawing || !findAdded(drawing, id)?.group) return;
+      change("Take overlap apart", false, () => patchDrawing(ungroup(get().drawing!, id)));
+      set({ selection: id, also: [], notice: { tone: "info", text: "Intersect now keeps only what lies inside it of everything drawn before it." } });
     },
     snapToScale: (id) => {
       const { drawing, options, setShape } = get();
@@ -558,59 +731,73 @@ export const useStudio = create<StudioState>()((set, get) => {
       const circle = drawing && findCircle(drawing, id);
       if (circle) setShape(id, { r: nearestStep(circle.r, options.proportions, unit) }, "Snap to scale");
     },
-    duplicate: (id, mirrored = false) => {
+    duplicate: (ids, mirrored = false) => {
+      settle();
       const { drawing } = get();
-      const shape = drawing && findAdded(drawing, id);
-      if (!shape) return;
+      if (!drawing) return;
+      const { shapes, name } = addedAmong(drawing, ids);
+      if (shapes.length === 0) return;
       // The line that is drawn on the canvas, and that shapes snap to.
       const { x: axis } = centreOf(drawing.run);
-      if (mirrored && isSymmetric(shape, axis)) {
-        set({ notice: { tone: "info", text: "This shape is already the same on both sides of the centre line." } });
+      if (mirrored && shapes.every((s) => isSymmetric(s, axis))) {
+        set({ notice: { tone: "info", text: `${shapes.length === 1 ? "This shape is" : "These shapes are"} already the same on both sides of the centre line.` } });
         return;
       }
-      settle();
-      const copy = mirrored
-        ? reflected(shape, axis)
-        : { ...shape, cx: shape.cx + COPY_OFFSET, cy: shape.cy + COPY_OFFSET };
-      insert(mirrored ? `Mirror ${nameOf(shape)}` : `Duplicate ${nameOf(shape)}`, { ...copy, id: freeId(drawing) }, id);
-      set({ status: mirrored ? "Mirrored copy added" : "Copy added" });
+      const { copies, ...stack } = withCopies(drawing, new Set(shapes.map((s) => s.id)), (s) =>
+        mirrored ? reflected(s, axis) : { ...s, cx: s.cx + COPY_OFFSET, cy: s.cy + COPY_OFFSET },
+      );
+      change(`${mirrored ? "Mirror" : "Duplicate"} ${name}`, false, () => patchDrawing({ custom: stack.custom, groups: stack.groups }));
+      set({ selection: copies[0], also: copies.slice(1), hover: null, tool: "select", status: mirrored ? "Mirrored copy added" : "Copy added" });
     },
-    reorder: (id, direction) => {
+    centre: (ids) => {
+      settle();
       const { drawing } = get();
       if (!drawing) return;
-      const from = drawing.custom.findIndex((c) => c.id === id);
-      const to = from + direction;
-      if (from < 0 || to < 0 || to >= drawing.custom.length) return;
-      const custom = [...drawing.custom];
-      [custom[from], custom[to]] = [custom[to], custom[from]];
-      change("Change order", false, () => patchDrawing({ custom }));
+      const { shapes, name } = addedAmong(drawing, ids);
+      if (shapes.length === 0) return;
+      const shift = centreOf(drawing.run).x - inkMiddle(shapes, drawing);
+      if (Math.abs(shift) < UNSEEN) return;
+      change(`Centre ${name}`, false, () => moveAdded(Object.fromEntries(shapes.map((s) => [s.id, { cx: s.cx + shift }]))));
     },
-    removeShape: (id) => {
+    reorder: (id, direction, whole = false) => {
+      const { drawing } = get();
+      if (!drawing) return;
+      const { custom } = moveInOrder(drawing, id, direction, whole);
+      if (custom !== drawing.custom) change("Change order", false, () => patchDrawing({ custom }));
+    },
+    removeShape: (ids) => {
+      settle();
       const { drawing, toggleHidden } = get();
       if (!drawing) return;
-      const added = findAdded(drawing, id);
-      if (!added) {
-        if (!drawing.hidden.has(id)) toggleHidden(id);
-        set({ selection: null });
+      const { shapes, name } = addedAmong(drawing, ids);
+      if (shapes.length === 0) {
+        const [id] = [ids].flat();
+        if (id !== undefined && !drawing.hidden.has(id)) toggleHidden(id);
+        set({ selection: null, also: [] });
         return;
       }
-      settle();
-      change(`Delete ${nameOf(added)}`, false, () => patchDrawing({ custom: get().drawing!.custom.filter((c) => c.id !== id) }));
-      set({ selection: null, hover: null, status: `${added.kind === "circle" ? "Circle" : "Rectangle"} deleted` });
+      const gone = new Set(shapes.map((s) => s.id));
+      change(`Delete ${name}`, false, () => patchDrawing({ ...without(drawing, gone), hidden: new Set([...drawing.hidden].filter((id) => !gone.has(id))) }));
+      set({ selection: null, also: [], hover: null, status: `${name[0].toUpperCase()}${name.slice(1)} deleted` });
     },
-    toggleHidden: (id) => {
+    toggleHidden: (ids) => {
       const { drawing } = get();
       if (!drawing) return;
+      const list = [ids].flat();
       const hidden = new Set(drawing.hidden);
-      if (!hidden.delete(id)) hidden.add(id);
-      change(hidden.has(id) ? "Hide guide" : "Show guide", false, () => patchDrawing({ hidden }));
+      const show = list.every((id) => hidden.has(id));
+      for (const id of list) {
+        if (show) hidden.delete(id);
+        else hidden.add(id);
+      }
+      change(show ? "Show guide" : "Hide guide", false, () => patchDrawing({ hidden }));
     },
     setGuides: (patch, live = false) =>
       change("Change construction", live, () => patchDrawing({ guides: { ...get().drawing!.guides, ...patch } })),
     setStyle: (patch, live = false) =>
       change(STYLE_LABELS[Object.keys(patch)[0] as keyof typeof STYLE_LABELS], live, () =>
         // A colour that is picked is meant, even when a theme would have used the same one.
-        patchDrawing({ style: { ...get().drawing!.style, ...("logoColor" in patch && { standIn: false }), ...patch } }),
+        patchDrawing({ style: { ...get().drawing!.style, ...("logoColor" in patch && { standIn: false, followsTheme: false }), ...patch } }),
       ),
     setTheme: (id) => {
       const theme = THEMES.find((t) => t.id === id);
@@ -622,11 +809,29 @@ export const useStudio = create<StudioState>()((set, get) => {
     undo: () => travel("past", "Undid"),
     redo: () => travel("future", "Redid"),
 
-    select: (selection) => set({ selection }),
+    select: (selection, also = []) => set({ selection, also }),
+    pick: (id, more = false) => {
+      const { drawing, gathering } = get();
+      const held = chosen(get());
+      if (id === null || !drawing) {
+        if (!more) set({ selection: null, also: [], gathering: false });
+        return;
+      }
+      const block = blockOf(drawing.custom, id).map((s) => s.id);
+      if ((more || gathering) && block.length > 0) {
+        const others = held.filter((h) => findAdded(drawing, h) && !block.includes(h));
+        const [selection = null, ...also] = block.every((b) => held.includes(b)) ? others : [id, ...block.filter((b) => b !== id), ...others];
+        set({ selection, also });
+        return;
+      }
+      const whole = !block.some((b) => held.includes(b));
+      set({ selection: id, also: whole ? block.filter((b) => b !== id) : [] });
+    },
     setHover: (hover) => {
       if (get().hover !== hover) set({ hover });
     },
-    setTool: (tool) => set({ tool, hover: null, ...(tool !== "select" && { selection: null }) }),
+    setGathering: (gathering) => set({ gathering }),
+    setTool: (tool) => set({ tool, hover: null, gathering: false, ...(tool !== "select" && { selection: null, also: [] }) }),
     setSnapping: (snapping) => set({ snapping }),
     setOriginal: (original) => set({ original }),
     setComparing: (comparing) => set({ comparing }),

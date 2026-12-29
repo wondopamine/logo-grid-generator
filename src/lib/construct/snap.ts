@@ -7,8 +7,8 @@
  * A" means "on a circle around A"), so two conditions at once are simply where
  * two of those curves cross.
  */
-import { dist, distanceToShape, intersect, lineDistance, nearestOnShape } from "./geometry";
-import { PHI, type CircleShape, type LineShape, type Pt, type Shape } from "./types";
+import { arcSpan, dist, distanceToShape, intersect, lineDistance, nearestOnShape, TAU } from "./geometry";
+import { PHI, type CircleShape, type LineShape, type LogoModel, type Pt, type Shape } from "./types";
 
 export type SnapKind = "concentric" | "aligned" | "tangent" | "on-rim" | "grid" | "axis" | "scale" | "equal" | "through-center" | "ratio";
 
@@ -32,12 +32,19 @@ export interface SnapPoint extends Pt {
   id: string;
 }
 
+/** A rounded corner of a rectangle: the stretch of a small circle that is drawn, clockwise from the first end. */
+export interface RoundCorner {
+  arc: CircleShape;
+  ends: readonly [Pt, Pt];
+}
+
 export interface SnapContext {
   /** Everything that can be snapped to. Exclude the shape being moved. */
   shapes: readonly Shape[];
   /** The stretches of a line that are really drawn. Further out, a circle can line up with it but not touch it. */
   ends?: ReadonlyMap<string, readonly (readonly [Pt, Pt])[]>;
   points?: readonly SnapPoint[];
+  corners?: readonly RoundCorner[];
   /** Capture distance in artboard units. Keep it constant on screen: pixels / zoom. */
   tolerance: number;
   /** Centre lines of the composition. */
@@ -50,10 +57,18 @@ export interface SnapContext {
   snapRadius?: (r: number) => number;
   /** How far the scale reaches. Its steps lie far apart, so it can pull harder than the rest. */
   scaleTolerance?: number;
+  /** A radius leaves the scale only to touch something or to equal another circle, not to line up with it. */
+  strictScale?: boolean;
+  /** For a circle that holds a logo together: the logo with this radius, or as close to it as the outline can follow. */
+  follow?: (r: number) => LogoModel;
+  /** For such a circle: whether the outline can follow to the steps of the scale on both sides of a radius. */
+  followsSteps?: (r: number) => boolean;
 }
 
 interface Locus {
   curve: Shape;
+  /** Where on the curve the condition is met, if not everywhere. */
+  holds?: (at: Pt) => boolean;
   kind: SnapKind;
   shapeId?: string;
   distance: number;
@@ -74,11 +89,54 @@ const gridReach = ({ tolerance, module = 0, strictGrid }: SnapContext) =>
   strictGrid ? module : Math.min(tolerance * GRID_REACH, module * GRID_SHARE);
 
 const TOUCH = 1e-3;
+/** No circle and no side gets smaller than this. */
+export const SMALLEST = 2;
 
 /** Whether `p`, a point on `line`, lies on a stretch that is drawn. */
 export function onStretch(line: LineShape, p: Pt, ends: SnapContext["ends"], slack = TOUCH): boolean {
   const stretches = ends?.get(line.id);
   return !stretches || stretches.some(([a, b]) => dist(a, p) + dist(p, b) <= dist(a, b) + slack);
+}
+
+/** Where a circle around `p` that touches the circle `other` does so. */
+function contactOf(other: CircleShape, p: Pt, r: number): Pt {
+  const d = Math.hypot(p.x - other.cx, p.y - other.cy) || 1;
+  // A circle that surrounds the other one touches it on the far side.
+  const surrounds = Math.abs(r - d - other.r) < Math.abs(r - Math.abs(d - other.r));
+  const share = ((surrounds ? -1 : 1) * other.r) / d;
+  return { x: other.cx + (p.x - other.cx) * share, y: other.cy + (p.y - other.cy) * share };
+}
+
+/** Whether `p`, a point on the circle of a rounded corner, lies on the stretch that is drawn. */
+function onCorner({ arc, ends }: RoundCorner, p: Pt): boolean {
+  const slack = TOUCH / arc.r;
+  const along = arcSpan(arc, 1, ends[0], p);
+  return along <= arcSpan(arc, 1, ends[0], ends[1]) + slack || along >= TAU - slack;
+}
+
+/** Whether the circle around `p` that touches the circle of a rounded corner touches the corner itself. */
+export const meetsCorner = (corner: RoundCorner, p: Pt, r: number): boolean => onCorner(corner, contactOf(corner.arc, p, r));
+
+interface Tangency {
+  other: Shape;
+  /** Where the middle of the moving circle has to be. */
+  curve: Shape;
+  holds?: (at: Pt) => boolean;
+}
+
+/** Every way for a circle of radius `r` to touch something. */
+function tangencies(r: number, ctx: SnapContext): Tangency[] {
+  const beside = (other: CircleShape): CircleShape[] => [
+    around(other, other.r + r),
+    ...(Math.abs(other.r - r) > ctx.tolerance ? [around(other, Math.abs(other.r - r))] : []),
+  ];
+  return [
+    ...ctx.shapes.flatMap((other): Tangency[] => {
+      if (other.kind === "circle") return beside(other).map((curve) => ({ other, curve }));
+      return [r, -r].map((by) => ({ other, curve: { ...other, offset: other.offset + by } }));
+    }),
+    ...(ctx.corners ?? []).flatMap((corner) => beside(corner.arc).map((curve): Tangency => ({ other: corner.arc, curve, holds: (at) => meetsCorner(corner, at, r) }))),
+  ];
 }
 
 /** Everything with a middle that something else can share or line up with. */
@@ -92,29 +150,23 @@ function sharedCentre(p: Pt, ctx: SnapContext): SnapPoint | null {
   return near.length > 0 ? near.reduce((a, b) => (dist(p, b) < dist(p, a) ? b : a)) : null;
 }
 
+function byCost(loci: Locus[], ctx: SnapContext): Locus[] {
+  const cost = (l: Locus) => l.distance + l.rank * ctx.tolerance * 0.08;
+  return loci.sort((a, b) => cost(a) - cost(b));
+}
+
 function centerLoci(p: Pt, r: number, ctx: SnapContext): Locus[] {
   const loci: Locus[] = [];
-  const add = (curve: Shape, kind: SnapKind, rank: number, shapeId?: string, reach = ctx.tolerance) => {
+  const add = (curve: Shape, kind: SnapKind, rank: number, shapeId?: string, reach = ctx.tolerance, holds?: Locus["holds"]) => {
     const distance = distanceToShape(curve, p);
-    if (distance <= reach) loci.push({ curve, kind, shapeId, distance, rank });
+    if (distance <= reach) loci.push({ curve, holds, kind, shapeId, distance, rank });
   };
   if (ctx.center) {
     add(vertical(ctx.center.x), "axis", 1);
     add(horizontal(ctx.center.y), "axis", 1);
   }
-  for (const s of ctx.shapes) {
-    if (s.kind === "line") {
-      if (r <= 0) continue;
-      add({ ...s, offset: s.offset + r }, "tangent", 2, s.id);
-      add({ ...s, offset: s.offset - r }, "tangent", 2, s.id);
-      continue;
-    }
-    if (r > 0) {
-      add(around(s, s.r + r), "tangent", 0, s.id);
-      if (Math.abs(s.r - r) > ctx.tolerance) add(around(s, Math.abs(s.r - r)), "tangent", 0, s.id);
-    }
-    add(around(s, s.r), "on-rim", 3, s.id);
-  }
+  if (r > 0) for (const { other, curve, holds } of tangencies(r, ctx)) add(curve, "tangent", other.kind === "line" ? 2 : 0, other.id, undefined, holds);
+  for (const s of ctx.shapes) if (s.kind === "circle") add(s, "on-rim", 3, s.id);
   for (const a of anchorsOf(ctx)) {
     add(vertical(a.x), "aligned", 2, a.id);
     add(horizontal(a.y), "aligned", 2, a.id);
@@ -123,9 +175,7 @@ function centerLoci(p: Pt, r: number, ctx: SnapContext): Locus[] {
     add(vertical(nearestLine(p.x, ctx.module)), "grid", 4, undefined, gridReach(ctx));
     add(horizontal(nearestLine(p.y, ctx.module)), "grid", 4, undefined, gridReach(ctx));
   }
-  const cost = (l: Locus) => l.distance + l.rank * ctx.tolerance * 0.08;
-  loci.sort((a, b) => cost(a) - cost(b));
-  return loci.filter((l, i) => i < 10 || l.kind === "grid");
+  return byCost(loci, ctx).filter((l, i) => i < 10 || l.kind === "grid");
 }
 
 function hintFor(locus: Locus, at: Pt, ctx: SnapContext): SnapHint {
@@ -133,13 +183,43 @@ function hintFor(locus: Locus, at: Pt, ctx: SnapContext): SnapHint {
   if (locus.shapeId) hint.shapeId = locus.shapeId;
   const anchor = anchorsOf(ctx).find((a) => a.id === locus.shapeId);
   const line = ctx.shapes.find((s) => s.id === locus.shapeId);
-  if (anchor) hint.to = { x: anchor.x, y: anchor.y };
+  const corner = ctx.corners?.find(({ arc }) => arc.id === locus.shapeId);
+  if (corner) hint.to = { x: corner.arc.cx, y: corner.arc.cy };
+  else if (anchor) hint.to = { x: anchor.x, y: anchor.y };
   else if (line) {
     hint.to = nearestOnShape(line, at);
     if (line.kind === "line" && !onStretch(line, hint.to, ctx.ends)) hint.kind = "aligned";
   } else if (locus.kind === "axis") hint.to = ctx.center;
   else if (locus.kind === "grid" && locus.curve.kind === "line") hint.axis = locus.curve.angle === 0 ? "x" : "y";
   return hint;
+}
+
+/** Where two of these conditions hold at once close to `p`, or else the place where the first one that can does. */
+function restOn(p: Pt, loci: Locus[], ctx: SnapContext): { at: Pt; holding: Locus[] } | null {
+  const met = ({ holds }: Locus, at: Pt) => !holds || holds(at);
+  // On a strict grid two of its lines always cross close by, so there is no need to settle for one condition.
+  const limit = ctx.strictGrid ? Infinity : ctx.tolerance * 1.3;
+
+  let best: { at: Pt; score: number } | null = null;
+  for (let i = 0; i < loci.length; i++) {
+    for (let j = i + 1; j < loci.length; j++) {
+      for (const at of intersect(loci[i].curve, loci[j].curve)) {
+        const d = dist(at, p);
+        if (d > limit || !met(loci[i], at) || !met(loci[j], at)) continue;
+        const score = d + (loci[i].rank + loci[j].rank) * ctx.tolerance * 0.05;
+        if (!best || score < best.score) best = { at, score };
+      }
+    }
+  }
+  if (best) {
+    const { at } = best;
+    // Three or more conditions often meet in one spot (that is what a grid is), so report every one that holds.
+    const holding = loci.filter((l) => distanceToShape(l.curve, at) < 1e-6 && met(l, at));
+    const useful = holding.filter((l) => l.kind !== "grid");
+    return { at, holding: (useful.length > 0 ? useful : holding).slice(0, 4) };
+  }
+  const nearest = loci.find((l) => met(l, nearestOnShape(l.curve, p)));
+  return nearest ? { at: nearestOnShape(nearest.curve, p), holding: [nearest] } : null;
 }
 
 /** Snap a moving centre. `r` is the moving circle's radius, or 0 for a bare point. */
@@ -150,38 +230,24 @@ export function snapCenter(p: Pt, r: number, ctx: SnapContext): { x: number; y: 
     return { ...at, hints: [{ kind: "concentric", shapeId: shared.id, from: at }] };
   }
 
-  const loci = centerLoci(p, r, ctx);
-  if (loci.length === 0) return { x: p.x, y: p.y, hints: [] };
-  // On a strict grid two of its lines always cross close by, so there is no need to settle for one condition.
-  const limit = ctx.strictGrid ? Infinity : ctx.tolerance * 1.3;
-
-  let best: { at: Pt; pair: [Locus, Locus]; score: number } | null = null;
-  for (let i = 0; i < loci.length; i++) {
-    for (let j = i + 1; j < loci.length; j++) {
-      for (const at of intersect(loci[i].curve, loci[j].curve)) {
-        const d = dist(at, p);
-        if (d > limit) continue;
-        const score = d + (loci[i].rank + loci[j].rank) * ctx.tolerance * 0.05;
-        if (!best || score < best.score) best = { at, pair: [loci[i], loci[j]], score };
-      }
-    }
-  }
-  if (best) {
-    const { at } = best;
-    // Three or more conditions often meet in one spot (that is what a grid is), so report every one that holds.
-    const holding = loci.filter((l) => distanceToShape(l.curve, at) < 1e-6);
-    const useful = holding.filter((l) => l.kind !== "grid");
-    return { ...at, hints: (useful.length > 0 ? useful : holding).slice(0, 4).map((l) => hintFor(l, at, ctx)) };
-  }
-  const at = nearestOnShape(loci[0].curve, p);
-  return { ...at, hints: [hintFor(loci[0], at, ctx)] };
+  const rest = restOn(p, centerLoci(p, r, ctx), ctx);
+  if (!rest) return { x: p.x, y: p.y, hints: [] };
+  return { ...rest.at, hints: rest.holding.map((l) => hintFor(l, rest.at, ctx)) };
 }
 
-/** Snap a radius while the centre stays put. */
-export function snapResize(c: Pt, r: number, ctx: SnapContext): { r: number; hints: SnapHint[] } {
+/**
+ * Snap a radius while the centre stays put. `confirm` picks the relations that really come
+ * about at a radius. One that brings none is passed over.
+ */
+export function snapResize(
+  c: Pt,
+  r: number,
+  ctx: SnapContext,
+  confirm: (r: number, hints: SnapHint[]) => SnapHint[] = (_, hints) => hints,
+): { r: number; hints: SnapHint[] } {
   const candidates: { r: number; hint: SnapHint; rank: number }[] = [];
   const add = (value: number, rank: number, hint: SnapHint, reach = ctx.tolerance) => {
-    if (value > 0.5 && Math.abs(value - r) <= reach) candidates.push({ r: value, rank, hint });
+    if (value >= SMALLEST && Math.abs(value - r) <= reach) candidates.push({ r: value, rank, hint });
   };
   if (ctx.snapRadius) add(ctx.snapRadius(r), 0, { kind: "scale" }, ctx.scaleTolerance);
   // On a scale the radius itself counts. Without one, the rim can come to rest on a grid line.
@@ -196,7 +262,8 @@ export function snapResize(c: Pt, r: number, ctx: SnapContext): { r: number; hin
   for (const s of ctx.shapes) {
     if (s.kind === "line") {
       const to = nearestOnShape(s, c);
-      add(Math.abs(lineDistance(s, c)), 1, { kind: onStretch(s, to, ctx.ends) ? "tangent" : "aligned", shapeId: s.id, from: c, to });
+      const touches = onStretch(s, to, ctx.ends);
+      if (touches || !ctx.strictScale) add(Math.abs(lineDistance(s, c)), 1, { kind: touches ? "tangent" : "aligned", shapeId: s.id, from: c, to });
       continue;
     }
     const center = { x: s.cx, y: s.cy };
@@ -205,12 +272,22 @@ export function snapResize(c: Pt, r: number, ctx: SnapContext): { r: number; hin
     if (d < 1e-6) continue;
     add(Math.abs(d - s.r), 1, { kind: "tangent", shapeId: s.id, from: c, to: center });
     add(d + s.r, 1, { kind: "tangent", shapeId: s.id, from: c, to: center });
-    add(d, 2, { kind: "through-center", shapeId: s.id, from: c, to: center });
+    if (!ctx.strictScale) add(d, 2, { kind: "through-center", shapeId: s.id, from: c, to: center });
   }
-  if (candidates.length === 0) return { r, hints: [] };
+  for (const corner of ctx.corners ?? []) {
+    const { id, cx, cy, r: own } = corner.arc;
+    const to = { x: cx, y: cy };
+    const d = dist(c, to);
+    for (const value of [Math.abs(d - own), d + own]) if (d > 1e-6 && meetsCorner(corner, c, value)) add(value, 1, { kind: "tangent", shapeId: id, from: c, to });
+  }
   const score = (k: (typeof candidates)[number]) => Math.abs(k.r - r) + k.rank * ctx.tolerance * 0.1;
-  const best = candidates.reduce((a, b) => (score(b) < score(a) ? b : a));
-  return { r: best.r, hints: candidates.filter((k) => Math.abs(k.r - best.r) < 1e-6).sort((a, b) => a.rank - b.rank).slice(0, 3).map((k) => k.hint) };
+  candidates.sort((a, b) => score(a) - score(b));
+  for (const best of candidates) {
+    const together = candidates.filter((k) => Math.abs(k.r - best.r) < 1e-6).sort((a, b) => a.rank - b.rank);
+    const hints = confirm(best.r, together.map((k) => k.hint));
+    if (hints.length > 0) return { r: best.r, hints: hints.slice(0, 3) };
+  }
+  return { r, hints: [] };
 }
 
 /* ------------------------------------------------------------------ */
@@ -282,35 +359,95 @@ function stopHint(axis: Axis, { mark }: Stop, at: Pt, span: [number, number]): S
   return hint;
 }
 
+const boxStop = (axis: Axis, c: Pt, half: Pt, ctx: SnapContext): Stop | null =>
+  snapAxis(axis, [{ v: c[axis], edge: false }, ...(half[axis] > 0 ? [-1, 1].map((side) => ({ v: c[axis] + side * half[axis], edge: true })) : [])], ctx);
+
 /**
  * Snap a box that moves as a whole, by its middle or any of its sides. With
  * `half` at zero this lines up a bare point. `only` keeps the other direction as it is.
+ * Its corners are round by `round`, which leaves the sides that much shorter.
  */
-export function snapBox(c: Pt, half: Pt, ctx: SnapContext, only?: Axis): { x: number; y: number; hints: SnapHint[] } {
-  const values = (axis: Axis) => [
-    { v: c[axis], edge: false },
-    ...(half[axis] > 0 ? [-1, 1].map((side) => ({ v: c[axis] + side * half[axis], edge: true })) : []),
-  ];
-  const sx = only === "y" ? null : snapAxis("x", values("x"), ctx);
-  const sy = only === "x" ? null : snapAxis("y", values("y"), ctx);
+export function snapBox(c: Pt, half: Pt, ctx: SnapContext, only?: Axis, round = 0): { x: number; y: number; hints: SnapHint[] } {
+  const sx = only === "y" ? null : boxStop("x", c, half, ctx);
+  const sy = only === "x" ? null : boxStop("y", c, half, ctx);
   const at = { x: c.x + (sx?.by ?? 0), y: c.y + (sy?.by ?? 0) };
   const shared = sx && sy && sx.mark.kind === "aligned" && sy.mark.kind === "aligned" ? sx.mark.shapeId : undefined;
   if (shared && shared === sy?.mark.shapeId && anchorsOf(ctx).some((a) => a.id === shared && dist(a, at) < 1e-6)) {
     return { ...at, hints: [{ kind: "concentric", shapeId: shared, from: at }] };
   }
-  const span = (axis: Axis): [number, number] => [at[axis] - half[axis], at[axis] + half[axis]];
+  const span = (axis: Axis): [number, number] => [at[axis] - half[axis] + round, at[axis] + half[axis] - round];
   return { ...at, hints: [...(sx ? [stopHint("x", sx, at, span("y"))] : []), ...(sy ? [stopHint("y", sy, at, span("x"))] : [])] };
+}
+
+const placed = ({ arc, ends: [a, b] }: RoundCorner, by: Pt): RoundCorner => ({
+  arc: { ...arc, cx: arc.cx + by.x, cy: arc.cy + by.y },
+  ends: [
+    { x: a.x + by.x, y: a.y + by.y },
+    { x: b.x + by.x, y: b.y + by.y },
+  ],
+});
+
+interface CornerTouch extends Locus {
+  hint: (at: Pt) => SnapHint;
+}
+
+/** Every way for one of `corners` to touch something. They are those of a box with its middle at zero, and the curves are for that middle. */
+function cornerTouches(corners: readonly RoundCorner[], p: Pt, ctx: SnapContext): CornerTouch[] {
+  return corners.flatMap((corner) => {
+    const { arc } = corner;
+    return tangencies(arc.r, ctx).flatMap(({ other, curve, holds }): CornerTouch[] => {
+      const locus: Shape =
+        curve.kind === "circle"
+          ? { ...curve, cx: curve.cx - arc.cx, cy: curve.cy - arc.cy }
+          : { ...curve, offset: curve.offset - arc.cx * Math.cos(curve.angle) - arc.cy * Math.sin(curve.angle) };
+      const distance = distanceToShape(locus, p);
+      if (distance > ctx.tolerance) return [];
+      const middle = (at: Pt): Pt => ({ x: at.x + arc.cx, y: at.y + arc.cy });
+      const meets = (at: Pt): boolean => {
+        const own = placed(corner, at);
+        if (other.kind === "circle") return meetsCorner(own, { x: other.cx, y: other.cy }, other.r) && (!holds || holds(middle(at)));
+        const to = nearestOnShape(other, middle(at));
+        return onCorner(own, to) && onStretch(other, to, ctx.ends);
+      };
+      const hint = (at: Pt): SnapHint => {
+        const from = middle(at);
+        return { kind: "tangent", shapeId: other.id, from, to: other.kind === "circle" ? { x: other.cx, y: other.cy } : nearestOnShape(other, from) };
+      };
+      return [{ curve: locus, holds: meets, kind: "tangent", shapeId: other.id, distance, rank: 0, hint }];
+    });
+  });
+}
+
+/** Like `snapBox`, for a box that can also come to rest with one of its round corners against something. */
+export function snapRounded(c: Pt, half: Pt, corners: readonly RoundCorner[], ctx: SnapContext): { x: number; y: number; hints: SnapHint[] } {
+  const box = snapBox(c, half, ctx, undefined, corners[0].arc.r);
+  const touches = cornerTouches(corners, c, ctx);
+  if (touches.length === 0) return box;
+  const stops = (["x", "y"] as const).flatMap((axis) => {
+    const stop = boxStop(axis, c, half, ctx);
+    if (!stop) return [];
+    const { by, mark } = stop;
+    const curve = axis === "x" ? vertical(c.x + by) : horizontal(c.y + by);
+    return [{ curve, kind: mark.kind, distance: Math.abs(by), rank: mark.rank }];
+  });
+  const rest = restOn(c, byCost([...touches, ...stops], ctx), ctx);
+  const touching = rest ? touches.filter((t) => rest.holding.includes(t)) : [];
+  if (!rest || touching.length === 0) return box;
+  // It may still line up with something in one direction.
+  const { hints } = snapBox(rest.at, half, { ...ctx, tolerance: 1e-6, strictGrid: false }, undefined, corners[0].arc.r);
+  return { ...rest.at, hints: [...touching.map((t) => t.hint(rest.at)), ...hints] };
 }
 
 /** Longer side over shorter side of the boxes worth stopping at: the square and the golden rectangle. */
 const RATIOS = [1, PHI];
 
-/** Snap a pulled corner or side of a box. `fixed` stays put; `moves` says which coordinates follow the pointer. */
+/** Snap a pulled corner or side of a box. `fixed` stays put; `moves` says which coordinates follow the pointer. `round` as for `snapBox`. */
 export function snapCorner(
   p: Pt,
   fixed: Pt,
   moves: { x: boolean; y: boolean },
   ctx: SnapContext,
+  round = 0,
 ): { x: number; y: number; hints: SnapHint[] } {
   const stops = {
     x: moves.x ? snapAxis("x", [{ v: p.x, edge: true }], ctx) : null,
@@ -343,10 +480,11 @@ export function snapCorner(
     hints.push({ kind: "ratio", ratio: ratio.value });
     if (!moves[other]) stops[other] = null;
   }
+  const short = Math.min(round, Math.abs(at.x - fixed.x) / 2, Math.abs(at.y - fixed.y) / 2);
   for (const axis of ["x", "y"] as const) {
     const stop = stops[axis];
     const other = axis === "x" ? "y" : "x";
-    if (stop) hints.push(stopHint(axis, stop, at, [Math.min(at[other], fixed[other]), Math.max(at[other], fixed[other])]));
+    if (stop) hints.push(stopHint(axis, stop, at, [Math.min(at[other], fixed[other]) + short, Math.max(at[other], fixed[other]) - short]));
   }
   return { ...at, hints };
 }

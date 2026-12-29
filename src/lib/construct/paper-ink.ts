@@ -232,8 +232,10 @@ function keepInk(cover: Field): Box | "empty" | "busy" {
     return b.x0 <= 1 || b.y0 <= 1 || b.x1 >= width - 2 || b.y1 >= height - 2;
   };
   const inner = strong.reduce((a, area, id) => a + (area && !atEdge(id) ? area : 0), 0);
+  // Beside a large filled shape a dot is next to nothing, but still far bigger and darker than dust.
+  const dot = (0.016 * Math.max(width, height)) ** 2;
   const keep = strong.map((area, id) => {
-    if (area < Math.max(8, largest * 0.012)) return false;
+    if (area < Math.max(8, largest * 0.012) && !(area >= dot && peak[id] > 0.85)) return false;
     // Table edges, fingers and page borders run off the photo; the drawing usually does not.
     return !(atEdge(id) && inner > total * 0.15);
   });

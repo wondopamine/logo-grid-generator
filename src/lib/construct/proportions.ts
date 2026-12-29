@@ -3,7 +3,7 @@ import { clamp } from "./geometry";
 import { goldenUnit, planGolden } from "./golden";
 import { planGrid } from "./grid";
 import { byRatio, circlesOf, evenly, joinParts, partway, splitParts, type Part } from "./parts";
-import { EXACT, moduleSize, radiusLabel, snapRadius } from "./scale";
+import { EXACT, isPlaced, moduleSize, radiusLabel, snapRadius } from "./scale";
 import { probeOutline } from "./strain";
 import type { CircleShape, FitResult, LogoModel, ProportionOptions, ProportionReport, ProportionResult } from "./types";
 
@@ -73,17 +73,27 @@ export function distinctCircles(circles: readonly CircleShape[]): CircleShape[] 
 /**
  * Read a model's radii in the given system without changing it. `unit` fixes the
  * scale; omit to find the best one. `drawn` tells shapes placed by hand from traced
- * ones, whose sizes keep a small remainder.
+ * ones, whose sizes keep a small remainder. `counts` can leave circles out of the
+ * numbers, such as the corners of a rectangle, which is one shape.
  */
-export function describeProportions(model: LogoModel, options: ProportionOptions, unit?: number, drawn?: (id: string) => boolean): ProportionReport {
+export function describeProportions(
+  model: LogoModel,
+  options: ProportionOptions,
+  unit?: number,
+  drawn?: (id: string) => boolean,
+  counts: (id: string) => boolean = () => true,
+): ProportionReport {
   const { system } = options;
   const scale = system === "none" ? 0 : (unit ?? (system === "grid" ? moduleSize(options) : goldenUnit(model, options)));
   const circles = circlesOf(model);
   const labels: Record<string, string> = {};
-  for (const { id, r } of circles) {
-    const label = radiusLabel(r, options, scale, drawn?.(id));
-    if (label !== null) labels[id] = label;
+  const placed: Record<string, boolean> = {};
+  for (const circle of circles) {
+    const label = radiusLabel(circle.r, options, scale, drawn?.(circle.id));
+    if (label !== null) labels[circle.id] = label;
+    placed[circle.id] = isPlaced(circle, options, scale, drawn?.(circle.id));
   }
-  const distinct = distinctCircles(circles);
-  return { unit: scale, labels, onScale: system === "none" ? 0 : distinct.filter((c) => labels[c.id] !== undefined).length, total: distinct.length };
+  const distinct = distinctCircles(circles.filter((c) => counts(c.id)));
+  const onScale = system === "none" ? [] : distinct.filter((c) => labels[c.id] !== undefined);
+  return { unit: scale, labels, placed, onScale: onScale.length, centred: onScale.filter((c) => placed[c.id]).length, total: distinct.length };
 }

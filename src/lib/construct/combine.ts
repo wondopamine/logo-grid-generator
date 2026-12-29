@@ -19,6 +19,8 @@ interface AddedBase {
   id: string;
   /** guide: drawn for reference only. */
   op: AddedOp;
+  /** Shapes that follow each other with the same group are worked out together. */
+  group?: string;
   cx: number;
   cy: number;
 }
@@ -849,37 +851,48 @@ function areaOf(shapes: Record<string, Shape>, layer: ModelLayer): Outline | nul
   return outline;
 }
 
-/** The same shape moved by at most 1.23 times `nudge`. */
-const nudged = (added: AddedShape, nudge: number): AddedShape =>
-  nudge === 0 ? added : { ...added, cx: added.cx + nudge, cy: added.cy - nudge * 0.7 };
-
-function toolOutline(added: AddedShape): Outline {
-  const { shapes, loop } = addedLoop(added);
-  return [joinRuns(loopEdges(Object.fromEntries(shapes.map((s) => [s.id, s])), loop))];
+/** What is added, cut out or kept: one shape, or all that a group comes to. */
+interface Tool {
+  /** What it consists of while it is still drawn with the pen. */
+  lines?: Loop[];
+  area: () => Outline | null;
 }
 
-function apply(work: Work, added: AddedShape, op: AreaOp, shapes: Record<string, Shape>, strokes: StrokeCuts): Work {
-  const { layer, pen, area } = work;
-  const isStroke = layer.mode === "stroke" && !work.redrawn;
-  const drawn = (a: AddedShape) => {
-    const tool = addedLoop(a);
-    return strokeOutline(Object.fromEntries(tool.shapes.map((s) => [s.id, s])), [tool.loop], pen, layer.id);
-  };
-  const merge = (base: Outline | null) =>
-    base &&
-    settle((nudge) => {
-      const shape = nudged(added, nudge);
-      const tool = pen > 0 && op === "add" ? drawn(shape) : toolOutline(shape);
-      return tool && combineOutlines(base, tool, op);
-    });
+/** `added` by itself: a filled area, or its outline drawn with the pen of a stroke layer. */
+function toolOf(added: AddedShape, pen: number, layer: string): Tool {
+  const { shapes, loop } = addedLoop(added);
+  const byId = Object.fromEntries(shapes.map((s) => [s.id, s]));
+  if (pen === 0) return { area: () => [joinRuns(loopEdges(byId, loop))] };
+  return { lines: [loop], area: () => strokeOutline(byId, [loop], pen, layer) };
+}
 
-  if (isStroke && op === "add") {
-    return { ...work, layer: { ...layer, loops: [...layer.loops, addedLoop(added).loop] }, area: () => merge(area())?.outline ?? null };
+/** The same outline moved by at most 1.23 times `nudge`. */
+function nudged(outline: Outline, nudge: number): Outline {
+  if (nudge === 0) return outline;
+  const [dx, dy] = [nudge, nudge * -0.7];
+  const move = (p: Pt): Pt => ({ x: p.x + dx, y: p.y + dy });
+  const moved = (s: Shape): Shape =>
+    s.kind === "circle" ? { ...s, cx: s.cx + dx, cy: s.cy + dy } : { ...s, offset: s.offset + dx * Math.cos(s.angle) + dy * Math.sin(s.angle) };
+  return outline.map((loop) => loop.map((e) => ({ ...e, shape: moved(e.shape), from: move(e.from), to: move(e.to) })));
+}
+
+const isStroke = ({ layer, redrawn }: Work) => layer.mode === "stroke" && !redrawn;
+
+function apply(work: Work, tool: Tool, op: AreaOp, shapes: Record<string, Shape>, strokes: StrokeCuts): Work {
+  const { layer, pen, area } = work;
+  const merge = () => {
+    const base = area();
+    const by = base && tool.area();
+    return by && settle((nudge) => combineOutlines(base, nudged(by, nudge), op));
+  };
+
+  if (isStroke(work) && op === "add" && tool.lines) {
+    return { ...work, layer: { ...layer, loops: [...layer.loops, ...tool.lines] }, area: () => merge()?.outline ?? null };
   }
-  const result = isStroke && strokes === "centre" ? null : merge(area());
+  const result = isStroke(work) && strokes === "centre" ? null : merge();
   if (result) return result.changed ? { ...work, area: () => result.outline, redrawn: true } : work;
-  if (!isStroke || op === "add") return work;
-  const region = toolOutline(added).flat();
+  if (!isStroke(work) || op === "add") return work;
+  const region = (tool.area() ?? []).flat();
   const loops = layer.loops.flatMap((loop) => trimStroke(shapes, loop, region, op));
   return { ...work, layer: { ...layer, loops }, area: () => strokeOutline(shapes, loops, pen, layer.id) };
 }
@@ -892,17 +905,44 @@ function apply(work: Work, added: AddedShape, op: AreaOp, shapes: Record<string,
  */
 export type StrokeCuts = "outline" | "centre";
 
+export interface CombineOptions {
+  strokes: StrokeCuts;
+  /** What each group as a whole does to the logo. A group that is missing here is "add". */
+  groups?: Readonly<Record<string, AddedOp>>;
+}
+
+/** Shapes that follow each other with the same group. A shape without one stands by itself. */
+function runsOf(added: readonly AddedShape[]): AddedShape[][] {
+  const runs: AddedShape[][] = [];
+  for (const item of added) {
+    const last = runs[runs.length - 1];
+    if (item.group !== undefined && last?.[0].group === item.group) last.push(item);
+    else runs.push([item]);
+  }
+  return runs;
+}
+
 /**
  * The finished logo: `model` with every added shape applied in order.
  * Adding goes into the topmost layer; cutting and intersecting go through all of them.
+ *
+ * A group works on an area of its own, which starts empty, and that area is then
+ * added to the logo, cut out of it or intersected with it. The cuts of a group
+ * that is added also go through what was there before, so that grouping shapes
+ * changes nothing by itself; only an intersect stays inside.
  */
 export function combineShapes(
   model: LogoModel,
   added: readonly AddedShape[],
-  { strokes }: { strokes: StrokeCuts } = { strokes: "outline" },
+  { strokes, groups = {} }: CombineOptions = { strokes: "outline" },
 ): LogoModel {
-  const active = added.filter((a) => a.op !== "guide");
-  if (active.length === 0) return model;
+  const steps = runsOf(added)
+    .map((run) => {
+      const { group } = run[0];
+      return { group, op: group === undefined ? "add" : (groups[group] ?? "add"), items: run.filter((a) => a.op !== "guide") };
+    })
+    .filter(({ op, items }) => op !== "guide" && items.length > 0);
+  if (steps.length === 0) return model;
 
   const shapes: Record<string, Shape> = { ...model.shapes };
   const start = (layer: ModelLayer): Work => ({
@@ -911,16 +951,34 @@ export function combineShapes(
     area: () => areaOf(model.shapes, layer),
     redrawn: false,
   });
-  let works = model.layers.map(start);
-  for (const item of active) {
+  const through = (works: Work[], tool: (work: Work) => Tool, op: AreaOp): Work[] => {
+    if (op !== "add") return works.map((work) => apply(work, tool(work), op, shapes, strokes));
+    const top = works[works.length - 1] ?? start({ id: "layer-0", color: NEW_LAYER_COLOR, mode: "fill", strokeWidth: 0, loops: [] });
+    return [...works.slice(0, -1), apply(top, tool(top), op, shapes, strokes)];
+  };
+  const put = (works: Work[], item: AddedShape): Work[] => {
     const op = item.op as AreaOp;
-    if (works.length === 0) {
-      if (op !== "add") continue;
-      works = [start({ id: "layer-0", color: NEW_LAYER_COLOR, mode: "fill", strokeWidth: 0, loops: [] })];
-    }
-    const top = works.length - 1;
-    works = works.map((work, i) => (op === "add" && i !== top ? work : apply(work, item, op, shapes, strokes)));
     for (const s of addedLoop(item).shapes) shapes[s.id] = s;
+    return through(works, ({ pen, layer }) => toolOf(item, op === "add" ? pen : 0, layer.id), op);
+  };
+
+  let works = model.layers.map(start);
+  for (const { group, op, items } of steps) {
+    if (op !== "add") {
+      // Starting without a layer there is no pen, so on a line logo too the group is an area.
+      const [own] = items.reduce(put, []);
+      works = through(works, () => ({ area: () => (own ? own.area() : []) }), op as AreaOp);
+      continue;
+    }
+    // Only what comes before the last intersect has to be kept apart from the logo.
+    const apart = group === undefined ? [] : items.slice(0, items.findLastIndex((item) => item.op === "intersect") + 1);
+    if (apart.length > 0) {
+      const top = works[works.length - 1];
+      const [own] = apart.reduce(put, top ? [{ ...top, layer: { ...top.layer, loops: [] }, area: () => [], redrawn: false }] : []);
+      works = apart.filter((item) => item.op === "cut").reduce(put, works);
+      if (own) works = through(works, () => ({ lines: isStroke(own) ? own.layer.loops : undefined, area: own.area }), "add");
+    }
+    works = items.slice(apart.length).reduce(put, works);
   }
 
   const used = new Map<string, Shape>();

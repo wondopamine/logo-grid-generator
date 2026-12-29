@@ -2,13 +2,26 @@
  * Turns pointer positions into exact shapes: where a drag wants a shape to be,
  * and which relation to the rest of the drawing it caught on the way.
  */
-import { fromLocal, sidesOf, toLocal } from "./added";
-import type { AddedRect } from "./combine";
+import { cornerRadius, fromLocal, sidesOf, toLocal } from "./added";
+import { addedLoop, type AddedRect } from "./combine";
 import { dist, lineDistance, nearestOnShape, segmentEnds } from "./geometry";
 import type { Grip } from "./hit-test";
-import { EXACT, nearestStep } from "./scale";
+import { reshape } from "./reshape";
+import { EXACT, nearestStep, stepBeyond } from "./scale";
 import { isShown, type Scene } from "./scene";
-import { onStretch, snapBox, snapCenter, snapCorner, snapResize, type SnapContext, type SnapHint } from "./snap";
+import {
+  meetsCorner,
+  onStretch,
+  SMALLEST,
+  snapBox,
+  snapCenter,
+  snapCorner,
+  snapResize,
+  snapRounded,
+  type RoundCorner,
+  type SnapContext,
+  type SnapHint,
+} from "./snap";
 import { isBlank, type Drawing, type NewShape } from "./store";
 import { ARTWORK_SIZE, type CircleShape, type LineShape, type LogoModel, type Pt } from "./types";
 
@@ -25,7 +38,6 @@ export interface Reach {
   scale: number;
 }
 
-const MIN_RADIUS = 2;
 const TURN = Math.PI / 12;
 const TURN_REACH = Math.PI / 60;
 
@@ -57,39 +69,80 @@ function drawnStretches(model: LogoModel): Map<string, [Pt, Pt][]> {
   return stretches;
 }
 
+function cornersOf(rect: AddedRect): RoundCorner[] {
+  const { shapes, loop } = addedLoop(rect);
+  return loop.segments.flatMap(({ shape }, i) => {
+    const arc = shapes.find((s) => s.id === shape);
+    const ends = segmentEnds(loop, i);
+    return arc?.kind === "circle" && ends ? [{ arc, ends: [ends.from, ends.to] }] : [];
+  });
+}
+
+/** What the logo does when its circle `id` is resized. Every radius asked for is solved once. */
+function follower(model: LogoModel, id: string) {
+  const seen = new Map<number, LogoModel>();
+  return (r: number): LogoModel => {
+    const after = seen.get(r) ?? reshape(model, model, id, { r }).model;
+    seen.set(r, after);
+    return after;
+  };
+}
+
+const reaches = (after: LogoModel, id: string, r: number): boolean => {
+  const shape = after.shapes[id];
+  return shape.kind === "circle" && Math.abs(shape.r - r) < 1e-6;
+};
+
 /** The logo's own circles are held by their neighbours and amplify every pull, so they snap from closer by. */
 const HELD = 0.65;
 
 /**
- * Everything on screen that `moving` can line up with. Without `moving`, for a shape
- * that is still to be drawn. A shape the user adds always follows the proportion
- * system; the logo's own circles only stop where it is near.
+ * Everything on screen that `moving` can line up with: one shape, or several that move as one.
+ * Without `moving`, for a shape that is still to be drawn. A shape the user adds always follows
+ * the proportion system. The logo's own circles do where the outline can follow, and otherwise
+ * only stop where it is near.
  */
-export function snapContext(drawing: Drawing, scene: Scene, moving: string | null, reach: Reach): SnapContext {
+export function snapContext(drawing: Drawing, scene: Scene, moving: string | readonly string[] | null, reach: Reach): SnapContext {
   const { run, custom, guides } = drawing;
   const { proportions } = run.options;
   const { unit } = run.report;
-  const held = moving !== null && moving in run.model.shapes;
+  const ids = new Set(moving === null ? [] : [moving].flat());
+  const own = [...ids].filter((id) => id in run.model.shapes);
+  const held = own.length > 0;
   // What cannot be seen should not pull either.
   const visible = new Set(scene.guides.flatMap((g) => (g.type !== "path" && g.type !== "text" && g.role !== "label" && g.shapeId ? [g.shapeId] : [])));
-  const without = held ? attached(run.model, moving) : null;
-  const base = Object.values(run.model.shapes).filter((s) => visible.has(s.id) && !without?.has(s.id));
-  const others = custom.filter((c) => c.id !== moving && isShown(drawing, c));
+  const without = new Set(own.flatMap((id) => [...attached(run.model, id)]));
+  const base = Object.values(run.model.shapes).filter((s) => visible.has(s.id) && !without.has(s.id));
+  const others = custom.filter((c) => !ids.has(c.id) && isShown(drawing, c));
   const circles = others.filter((c) => c.kind === "circle").map(({ id, cx, cy, r }): CircleShape => ({ id, kind: "circle", cx, cy, r }));
-  const sides = others.flatMap((c) => (c.kind === "rect" ? sidesOf(c) : []));
+  const rects = others.filter((c) => c.kind === "rect");
+  const sides = rects.flatMap(sidesOf);
   const ends = drawnStretches(run.model);
   for (const side of sides) ends.set(side.line.id, [side.ends]);
+  const scaled = proportions.system !== "none" && unit > 0;
+  const step = (r: number) => {
+    const near = nearestStep(r, proportions, unit);
+    return near < SMALLEST ? stepBeyond(near, 1, proportions, unit) : near;
+  };
+  const follow = own.length === 1 ? follower(run.model, own[0]) : undefined;
+  const canReach = (r: number) => follow !== undefined && reaches(follow(r), own[0], r);
   return {
     shapes: [...base, ...circles, ...sides.map((s) => s.line)],
     ends,
-    points: others.filter((c) => c.kind === "rect").map(({ id, cx, cy }) => ({ id, x: cx, y: cy })),
+    points: rects.map(({ id, cx, cy }) => ({ id, x: cx, y: cy })),
+    corners: rects.flatMap(cornersOf),
     tolerance: reach.snap * (held ? HELD : 1),
     // The middle of the logo shifts along with its own circles, so they have nothing to aim for there.
     center: !held && (guides.axes || isBlank(drawing)) ? scene.centre : undefined,
     module: guides.modules || proportions.system === "grid" ? ARTWORK_SIZE / proportions.divisions : undefined,
     strictGrid: !held && proportions.system === "grid",
-    ...(proportions.system !== "none" &&
-      unit > 0 && { snapRadius: (r: number) => nearestStep(r, proportions, unit), scaleTolerance: held ? reach.scale * HELD : Infinity }),
+    strictScale: proportions.system === "golden",
+    follow,
+    ...(scaled && {
+      snapRadius: step,
+      scaleTolerance: held ? reach.scale * HELD : Infinity,
+      followsSteps: (r: number) => canReach(step(r)) && canReach(stepBeyond(step(r), r < step(r) ? -1 : 1, proportions, unit)),
+    }),
   };
 }
 
@@ -125,15 +178,28 @@ export function moveCircle(circle: CircleShape, own: boolean, from: Pt, p: Pt, c
 
 export function resizeCircle(circle: CircleShape, from: Pt, p: Pt, ctx: SnapContext, keys: Keys): Aim<{ r: number }> {
   const center = { x: circle.cx, y: circle.cy };
-  const wanted = Math.max(MIN_RADIUS, circle.r + dist(p, center) - dist(from, center));
+  const wanted = Math.max(SMALLEST, circle.r + dist(p, center) - dist(from, center));
   if (keys.free) return { patch: { r: wanted }, hints: [] };
-  const { r, hints } = snapResize(center, wanted, ctx);
+  const { follow } = ctx;
+  const strict = ctx.scaleTolerance === Infinity || (ctx.followsSteps?.(wanted) ?? false);
+  // The outline may not get that far, or have to shift the circle on the way.
+  const confirm = follow && ((r: number, hints: SnapHint[]) => {
+    const after = follow(r);
+    return reaches(after, circle.id, r) ? confirmed(hints, after.shapes[circle.id] as CircleShape, after, ctx) : [];
+  });
+  const { r, hints } = snapResize(center, wanted, strict ? { ...ctx, scaleTolerance: Infinity } : ctx, confirm);
   const moved = Math.abs(wanted - circle.r);
+  // Between two steps there is only the size it had to go back to.
+  if (nearStart(moved, Math.abs(wanted - r), ctx)) return { patch: { r: strict ? circle.r : wanted }, hints: [] };
   // A step that pulls from far away must not hold on to a circle that started on it for just as long.
-  const stuck = Math.abs(r - circle.r) < 1e-6 && ctx.scaleTolerance !== Infinity && moved > ctx.tolerance / 2;
-  if (stuck || nearStart(moved, Math.abs(wanted - r), ctx)) return { patch: { r: wanted }, hints: [] };
-  return { patch: { r: Math.max(MIN_RADIUS, r) }, hints };
+  const stuck = Math.abs(r - circle.r) < 1e-6 && !strict && moved > ctx.tolerance / 2;
+  if (stuck) return { patch: { r: wanted }, hints: [] };
+  return { patch: { r }, hints };
 }
+
+const isLevel = (rect: AddedRect) => Math.abs(Math.sin(2 * rect.angle)) < 1e-6;
+/** Whether the width of a level rectangle runs up and down. */
+const onEnd = (rect: AddedRect) => Math.abs(Math.sin(rect.angle)) > 0.5;
 
 export function moveRect(rect: AddedRect, from: Pt, p: Pt, ctx: SnapContext, keys: Keys): Aim<{ cx: number; cy: number }> {
   let [dx, dy] = [p.x - from.x, p.y - from.y];
@@ -142,10 +208,10 @@ export function moveRect(rect: AddedRect, from: Pt, p: Pt, ctx: SnapContext, key
   const at = { x: rect.cx + dx, y: rect.cy + dy };
   if (keys.free) return { patch: { cx: at.x, cy: at.y }, hints: [] };
   // The sides of a turned rectangle are not level, so only its middle lines up.
-  const level = Math.abs(Math.sin(2 * rect.angle)) < 1e-6;
-  const turned = Math.abs(Math.sin(rect.angle)) > 0.5;
-  const half = level ? { x: (turned ? rect.height : rect.width) / 2, y: (turned ? rect.width : rect.height) / 2 } : { x: 0, y: 0 };
-  const { x, y, hints } = snapBox(at, half, ctx, only);
+  const [w, h] = onEnd(rect) ? [rect.height, rect.width] : [rect.width, rect.height];
+  const half = isLevel(rect) ? { x: w / 2, y: h / 2 } : { x: 0, y: 0 };
+  const corners = cornersOf({ ...rect, cx: 0, cy: 0 });
+  const { x, y, hints } = corners.length > 0 && !only ? snapRounded(at, half, corners, ctx) : snapBox(at, half, ctx, only, cornerRadius(rect));
   if (nearStart(Math.hypot(dx, dy), dist(at, { x, y }), ctx)) return { patch: { cx: at.x, cy: at.y }, hints: [] };
   return { patch: { cx: x, cy: y }, hints };
 }
@@ -159,14 +225,22 @@ export function resizeRect(
   ctx: SnapContext,
   keys: Keys,
 ): Aim<{ cx: number; cy: number; width: number; height: number }> {
+  if (rect.angle !== 0 && isLevel(rect)) {
+    // The same rectangle without the turn, with the grip where it is now.
+    const swap = onEnd(rect);
+    const [cos, sin] = [Math.round(Math.cos(rect.angle)), Math.round(Math.sin(rect.angle))];
+    const upright = { ...rect, angle: 0, width: swap ? rect.height : rect.width, height: swap ? rect.width : rect.height };
+    const { patch, hints } = resizeRect(upright, { x: grip.x * cos - grip.y * sin, y: grip.x * sin + grip.y * cos } as Grip, from, p, ctx, keys);
+    return { patch: swap ? { ...patch, width: patch.height, height: patch.width } : patch, hints };
+  }
   const half = { x: rect.width / 2, y: rect.height / 2 };
   const [a, b] = [toLocal(rect, from), toLocal(rect, p)];
   const fixed = { x: -grip.x * half.x, y: -grip.y * half.y };
   const pulled = { x: grip.x * half.x + b.x - a.x, y: grip.y * half.y + b.y - a.y };
   // Never past the side that stays: a rectangle does not turn inside out.
   const hold = (q: Pt): Pt => ({
-    x: grip.x ? grip.x * Math.max(MIN_RADIUS - half.x, grip.x * q.x) : 0,
-    y: grip.y ? grip.y * Math.max(MIN_RADIUS - half.y, grip.y * q.y) : 0,
+    x: grip.x ? grip.x * Math.max(SMALLEST - half.x, grip.x * q.x) : 0,
+    y: grip.y ? grip.y * Math.max(SMALLEST - half.y, grip.y * q.y) : 0,
   });
   let corner = hold(pulled);
   let hints: SnapHint[] = [];
@@ -178,21 +252,16 @@ export function resizeRect(
     // A side that stays still has its length measured from where it is.
     const seen = { x: moves.x ? corner.x : half.x, y: moves.y ? corner.y : half.y };
     const still = { x: moves.x ? fixed.x : -half.x, y: moves.y ? fixed.y : -half.y };
-    if (Math.abs(rect.angle) < 1e-9) {
-      const shift = (q: Pt): Pt => ({ x: q.x + rect.cx, y: q.y + rect.cy });
-      const s = snapCorner(shift(seen), shift(still), moves, ctx);
-      corner = hold({ x: s.x - rect.cx, y: s.y - rect.cy });
+    // The sides of a turned rectangle are not level, so only its proportion counts.
+    const level = rect.angle === 0;
+    const place = level ? { x: rect.cx, y: rect.cy } : { x: 0, y: 0 };
+    const placed = (q: Pt): Pt => ({ x: q.x + place.x, y: q.y + place.y });
+    const s = snapCorner(placed(seen), placed(still), moves, level ? ctx : { shapes: [], tolerance: ctx.tolerance }, rect.radius);
+    const stop = { x: grip.x ? s.x - place.x : 0, y: grip.y ? s.y - place.y : 0 };
+    const fits = dist(hold(stop), stop) < 1e-9;
+    if (fits && !nearStart(dist(corner, { x: grip.x * half.x, y: grip.y * half.y }), dist(corner, stop), ctx)) {
+      corner = stop;
       hints = s.hints;
-    } else {
-      const s = snapCorner(seen, still, moves, { shapes: [], tolerance: ctx.tolerance });
-      corner = hold(s);
-      hints = s.hints;
-    }
-    const stopped = { x: grip.x ? corner.x : 0, y: grip.y ? corner.y : 0 };
-    const free = hold(pulled);
-    if (nearStart(dist(free, { x: grip.x * half.x, y: grip.y * half.y }), dist(free, stopped), ctx)) {
-      corner = free;
-      hints = [];
     }
   }
   const middle = fromLocal(rect, { x: grip.x ? (corner.x + fixed.x) / 2 : 0, y: grip.y ? (corner.y + fixed.y) / 2 : 0 });
@@ -221,9 +290,9 @@ export function startAt(kind: "circle" | "rect", p: Pt, ctx: SnapContext, keys: 
 }
 
 export function drawnCircle(center: Pt, p: Pt, ctx: SnapContext, keys: Keys): { shape: NewShape; hints: SnapHint[] } {
-  const wanted = Math.max(MIN_RADIUS, dist(center, p));
+  const wanted = Math.max(SMALLEST, dist(center, p));
   const { r, hints } = keys.free ? { r: wanted, hints: [] } : snapResize(center, wanted, ctx);
-  return { shape: { kind: "circle", cx: center.x, cy: center.y, r: Math.max(MIN_RADIUS, r) }, hints };
+  return { shape: { kind: "circle", cx: center.x, cy: center.y, r: Math.max(SMALLEST, r) }, hints };
 }
 
 export function drawnRect(from: Pt, p: Pt, ctx: SnapContext, keys: Keys): { shape: NewShape; hints: SnapHint[] } {
@@ -241,8 +310,8 @@ export function drawnRect(from: Pt, p: Pt, ctx: SnapContext, keys: Keys): { shap
     kind: "rect",
     cx: (from.x + to.x) / 2,
     cy: (from.y + to.y) / 2,
-    width: Math.max(MIN_RADIUS, Math.abs(to.x - from.x)),
-    height: Math.max(MIN_RADIUS, Math.abs(to.y - from.y)),
+    width: Math.max(SMALLEST, Math.abs(to.x - from.x)),
+    height: Math.max(SMALLEST, Math.abs(to.y - from.y)),
     radius: 0,
     angle: 0,
   };
@@ -269,7 +338,8 @@ export function confirmed(hints: SnapHint[], circle: CircleShape, after: LogoMod
     }
     if (!hint.shapeId) return null;
     const point = ctx.points?.find((p) => p.id === hint.shapeId);
-    const other = after.shapes[hint.shapeId] ?? ctx.shapes.find((s) => s.id === hint.shapeId);
+    const corner = ctx.corners?.find(({ arc }) => arc.id === hint.shapeId);
+    const other = after.shapes[hint.shapeId] ?? ctx.shapes.find((s) => s.id === hint.shapeId) ?? corner?.arc;
     if (other?.kind === "line") {
       const to = nearestOnShape(other, at);
       if (!same(Math.abs(lineDistance(other, at)), circle.r)) return null;
@@ -282,7 +352,7 @@ export function confirmed(hints: SnapHint[], circle: CircleShape, after: LogoMod
     const holds: Partial<Record<SnapHint["kind"], boolean>> = {
       concentric: apart < EXACT,
       aligned: same(at.x, to.x) || same(at.y, to.y),
-      tangent: same(apart, r + circle.r) || same(apart, Math.abs(r - circle.r)),
+      tangent: (same(apart, r + circle.r) || same(apart, Math.abs(r - circle.r))) && (!corner || meetsCorner(corner, at, circle.r)),
       "on-rim": same(apart, r),
       "through-center": same(apart, circle.r),
       equal: same(circle.r, r),

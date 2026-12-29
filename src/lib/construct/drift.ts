@@ -137,14 +137,15 @@ function thin(spots: Spot[]): Spot[] {
   return kept;
 }
 
-const sources = new WeakMap<TraceResult, { probes: Spot[]; cells: Cells }[]>();
+const sources = new WeakMap<TraceResult, { id: string; strokeWidth: number; probes: Spot[]; cells: Cells }[]>();
 
+/** The upload as it was read, before anything was mirrored. */
 function sourceOf(trace: TraceResult) {
   const known = sources.get(trace);
   if (known) return known;
-  const source = trace.layers.map(({ paths, mode }) => {
+  const source = (trace.source ?? trace.layers).map(({ id, paths, mode, strokeWidth }) => {
     const spots = spotsOf(paths, mode === "fill");
-    return { probes: thin(spots), cells: cellsOf(spots) };
+    return { id, strokeWidth, probes: thin(spots), cells: cellsOf(spots) };
   });
   sources.set(trace, source);
   return source;
@@ -159,15 +160,17 @@ function sourceOf(trace: TraceResult) {
 export function drift(trace: TraceResult, model: LogoModel): number {
   const source = sourceOf(trace);
   let worst = (trace.pixelSize ?? 0) / 2;
-  for (let i = 0; i < Math.max(source.length, model.layers.length); i++) {
-    const { probes, cells } = source[i] ?? { probes: [], cells: new Map() };
-    const layer = model.layers[i];
+  for (const id of new Set([...source, ...model.layers].map((layer) => layer.id))) {
+    const { probes, cells, strokeWidth } = source.find((l) => l.id === id) ?? { probes: [], cells: new Map(), strokeWidth: 0 };
+    const layer = model.layers.find((l) => l.id === id);
     const tracks = layer?.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed })) ?? [];
     const filled = layer?.mode === "fill";
     const spots = spotsOf(tracks, filled);
-    worst = farthest(spots, cells, worst);
+    // Lines are compared along their middle, so their edges are off by this much more.
+    const wider = layer && !filled ? Math.abs(layer.strokeWidth - strokeWidth) / 2 : 0;
+    worst = farthest(spots, cells, Math.max(0, worst - wider));
     // An edge between ink and ink, or paper and paper, cannot be seen and so does not stand for anything in the upload.
-    worst = farthest(probes, cellsOf(filled ? spots.filter((spot) => spot.inward) : spots), worst);
+    worst = wider + farthest(probes, cellsOf(filled ? spots.filter((spot) => spot.inward) : spots), worst);
   }
   return worst;
 }

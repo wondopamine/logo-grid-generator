@@ -2,7 +2,7 @@
 import { addedLoop, type AddedRect, type AddedShape } from "./combine";
 import { segmentEnds, signedAngle } from "./geometry";
 import { loopPath } from "./path";
-import { EXACT, goldenPower, nearestStep, superscript } from "./scale";
+import { EXACT, goldenPower, isPlaced, MIDDLE, nearestStep, onHalfLine, radiusLabel, stepBeyond, superscript } from "./scale";
 import { PHI, type CircleShape, type LineShape, type LogoModel, type ProportionOptions, type Pt } from "./types";
 
 const PREFIX = "added-";
@@ -118,17 +118,81 @@ export function rectLabel({ width, height }: AddedRect, { system }: ProportionOp
   return w && h ? `${w} × ${h}u` : null;
 }
 
-/** The same shape with its size on the scale. */
+/** A pill keeps its round ends, whatever they measure. */
+const isPill = (rect: AddedRect) => Math.min(rect.width, rect.height) / 2 - cornerRadius(rect) <= EXACT;
+
+/** Whether the sides run along the grid. */
+const isUpright = ({ angle }: AddedRect) => Math.abs(Math.sin(2 * angle)) < 1e-4;
+
+/** A quarter turn swaps width and height. */
+const isOnEnd = ({ angle }: AddedRect) => Math.abs(Math.sin(angle)) > 0.5;
+
+const hasScale = ({ system }: ProportionOptions, unit: number) => system !== "none" && unit > 0;
+
+/** Whether snapping has nothing left to do: size and corner radius are on the scale, and on the grid the place is too. */
+export function fits(shape: AddedShape, options: ProportionOptions, unit: number): boolean {
+  if (!hasScale(options, unit)) return true;
+  if (shape.kind === "circle") return radiusLabel(shape.r, options, unit, true) !== null && isPlaced(shape, options, unit, true);
+  const radius = cornerRadius(shape);
+  if (rectLabel(shape, options, unit) === null) return false;
+  if (radius > EXACT && !isPill(shape) && radiusLabel(radius, options, unit, true) === null) return false;
+  if (!isUpright(shape)) return true;
+  const [across, down] = isOnEnd(shape) ? [shape.height, shape.width] : [shape.width, shape.height];
+  return [-0.5, 0.5].every((side) => isPlaced({ cx: shape.cx + side * across, cy: shape.cy + side * down }, options, unit, true));
+}
+
+/** The same shape with its size on the scale, and on the grid in the nearest place there. */
 export function onScale(shape: AddedShape, options: ProportionOptions, unit: number): AddedShape {
-  if (options.system === "none" || !(unit > 0)) return shape;
-  if (shape.kind === "circle") return { ...shape, r: nearestStep(shape.r, options, unit) };
-  if (options.system === "grid") {
-    return { ...shape, width: nearestStep(shape.width, options, unit), height: nearestStep(shape.height, options, unit) };
-  }
-  // The longer side stays and the shorter one goes to the nearest golden proportion.
-  const long = Math.max(shape.width, shape.height);
-  const short = long / PHI ** ratioSteps(shape.width, shape.height);
-  return shape.width >= shape.height ? { ...shape, width: long, height: short } : { ...shape, width: short, height: long };
+  if (!hasScale(options, unit)) return shape;
+  if (shape.kind === "circle") return { ...shape, ...circleOnScale(shape, options, unit) };
+  const sized = options.system === "grid" ? rectOnGrid(shape, unit) : goldenRect(shape);
+  return { ...sized, radius: cornerOnScale(shape, sized, options, unit) };
+}
+
+/** The longer side stays and the shorter one goes to the nearest golden proportion. */
+function goldenRect(rect: AddedRect): AddedRect {
+  const long = Math.max(rect.width, rect.height);
+  const short = long / PHI ** ratioSteps(rect.width, rect.height);
+  return rect.width >= rect.height ? { ...rect, width: long, height: short } : { ...rect, width: short, height: long };
+}
+
+const toModules = (length: number, module: number) => Math.max(1, Math.round(length / module)) * module;
+
+function rectOnGrid(rect: AddedRect, unit: number): AddedRect {
+  if (!isUpright(rect)) return { ...rect, width: toModules(rect.width, unit / 2), height: toModules(rect.height, unit / 2) };
+  const along = (middle: number, length: number): [number, number] => {
+    // An odd number of half modules cannot be in the middle and have both ends on the grid.
+    if (Math.abs(middle - MIDDLE) <= EXACT) return [MIDDLE, toModules(length, unit)];
+    const size = toModules(length, unit / 2);
+    return [onHalfLine(middle - size / 2, unit) + size / 2, size];
+  };
+  const onEnd = isOnEnd(rect);
+  const [cx, across] = along(rect.cx, onEnd ? rect.height : rect.width);
+  const [cy, down] = along(rect.cy, onEnd ? rect.width : rect.height);
+  return { ...rect, cx, cy, width: onEnd ? down : across, height: onEnd ? across : down };
+}
+
+/** The nearest corner radius on the scale that fits into the new size. */
+function cornerOnScale(rect: AddedRect, sized: AddedRect, options: ProportionOptions, unit: number): number {
+  const half = Math.min(sized.width, sized.height) / 2;
+  if (isPill(rect)) return Math.max(rect.radius, half);
+  const radius = Math.min(cornerRadius(rect), half);
+  if (radius <= EXACT) return rect.radius;
+  const nearest = nearestStep(radius, options, unit);
+  const step = nearest > half + 1e-9 ? stepBeyond(nearest, -1, options, unit) : nearest;
+  if (step > 0) return step;
+  return radius < half / 2 ? 0 : half;
+}
+
+/** Whether a circle of the logo is on the scale, and on the grid in its place, as the report has it. */
+export const circleFits = (circle: CircleShape, options: ProportionOptions, unit: number): boolean =>
+  !hasScale(options, unit) || (radiusLabel(circle.r, options, unit) !== null && isPlaced(circle, options, unit));
+
+/** The nearest radius on the scale, and on the grid the nearest place too. */
+export function circleOnScale({ cx, cy, r }: Omit<CircleShape, "id">, options: ProportionOptions, unit: number): { r: number; cx?: number; cy?: number } {
+  if (!hasScale(options, unit)) return { r };
+  const size = nearestStep(r, options, unit);
+  return options.system === "grid" ? { r: size, cx: onHalfLine(cx, unit), cy: onHalfLine(cy, unit) } : { r: size };
 }
 
 /** Whether a reflection of `shape` about `x` would land on the shape itself. */

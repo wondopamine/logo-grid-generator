@@ -49,12 +49,15 @@ export function Segmented<T extends string>({
 const OPS: { value: AddedOp; label: string; hint: string }[] = [
   { value: "add", label: "Add", hint: "Joins the logo" },
   { value: "cut", label: "Cut", hint: "Cuts a hole or a bite out of the logo" },
-  { value: "intersect", label: "Intersect", hint: "Keeps only the part of the logo inside this shape" },
+  { value: "intersect", label: "Intersect", hint: "Keeps only what lies inside it of the shapes it touches" },
   { value: "guide", label: "Guide", hint: "Drawn for reference, does not change the logo" },
 ];
 
-export function OpSwitch({ value, onChange }: { value: AddedOp; onChange: (op: AddedOp) => void }) {
-  return <Segmented label="What the shape does to the logo" value={value} options={OPS} fitted onChange={onChange} />;
+/** The same for an overlap, which is on top of the logo as a whole. */
+const WHOLE_OPS = OPS.map((op) => (op.value === "intersect" ? { ...op, hint: "Keeps only what lies inside it of everything before it" } : op));
+
+export function OpSwitch({ value, whole = false, onChange }: { value: AddedOp; /** For an overlap of several shapes. */ whole?: boolean; onChange: (op: AddedOp) => void }) {
+  return <Segmented label={`What the ${whole ? "overlap" : "shape"} does to the logo`} value={value} options={whole ? WHOLE_OPS : OPS} fitted onChange={onChange} />;
 }
 
 /** How far a finger goes sideways before it is moving a slider and not scrolling past it. */
@@ -117,8 +120,8 @@ export function Range({
         if (landed.current && Math.abs(event.clientX - landed.current.x) > SLIDE_START) settle(true);
       }}
       onPointerUp={() => {
-        if (landed.current === null) return;
-        settle(true);
+        if (landed.current !== null) settle(true);
+        // The browser says nothing when the knob is let go of where it was picked up.
         onCommit?.();
       }}
       onPointerCancel={() => settle(false)}

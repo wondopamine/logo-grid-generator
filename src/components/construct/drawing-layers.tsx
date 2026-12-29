@@ -185,8 +185,9 @@ export function SnapLayer({ hints, color, zoom }: { hints: SnapHint[]; color: st
   const line = { stroke: color, strokeWidth: 1.5, vectorEffect: "non-scaling-stroke" as const, fill: "none" };
   return (
     <g pointerEvents="none" data-part="snaps">
-      {hints.map(({ kind, shapeId, from, to }, i) => (
-        <g key={`${kind} ${shapeId ?? i}`}>
+      {hints.map(({ from, to }, i) => (
+        // Two of them can be of the same kind and about the same shape: one across, one down.
+        <g key={i}>
           {from && to ? <line x1={from.x} y1={from.y} x2={to.x} y2={to.y} {...line} strokeDasharray="4 3" /> : null}
           {to ? <path d={cross(to.x, to.y)} {...line} /> : null}
           {from ? <path d={cross(from.x, from.y)} {...line} /> : null}

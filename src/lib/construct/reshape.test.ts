@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ringWithDot, roundedSquare } from "./fixtures";
+import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist, distanceToShape } from "./geometry";
 import { sampleSegment } from "./path";
 import { reshape } from "./reshape";
@@ -134,6 +134,60 @@ function drag(start: LogoModel, id: string, at: (t: number) => ShapePatch, lengt
 }
 
 describe("reshape", () => {
+  it.each<[string, LogoModel, string, number[]]>([
+    ["a lobe", heart(), "lobe", [20, 60]],
+    ["the side of a heart", heart(), "side", [-20, 20]],
+    ["the bowl of a drop", drop(), "bowl", [-60, -20, 20, 60]],
+    ["a corner of a square", roundedSquare(), "ne", [-60, -20, 20, 60]],
+    ["half an S", lineS(), "upper", [-60, 60]],
+    ["a dot in a ring", ringWithDot(), "dot", [-20, 20]],
+  ])("keeps the edge of %s under the pointer while it is resized", (_, start, id, pulls) => {
+    const { cx, cy, r } = circle(start, id);
+    for (const by of pulls) {
+      const { model, ok } = reshape(start, start, id, { r: r + by });
+      expect(ok).toBe(true);
+      expect(circle(model, id)).toMatchObject({ cx, cy, r: r + by });
+    }
+  });
+
+  it("keeps straight edges level and upright, and other corners as round as they were", () => {
+    const start = roundedSquare();
+    const { model } = reshape(start, start, "ne", { r: 150 });
+    expect(model.shapes.top).toMatchObject({ angle: -Math.PI / 2, offset: expect.closeTo(-160, 6) });
+    expect(model.shapes.right).toMatchObject({ angle: 0, offset: expect.closeTo(840, 6) });
+    for (const id of ["nw", "se", "sw"]) expect(circle(model, id).r).toBe(110);
+  });
+
+  it("lets a resized circle slide where it would come loose otherwise, and no further", () => {
+    const start = ringWithDot();
+    const before = circle(start, "dot");
+    const { model, ok } = reshape(start, start, "dot", { r: before.r - 40 });
+    expect(ok).toBe(true);
+    const slid = dist({ x: before.cx, y: before.cy }, { x: circle(model, "dot").cx, y: circle(model, "dot").cy });
+    expect(slid).toBeGreaterThan(1);
+    expect(slid).toBeLessThan(3);
+  });
+
+  it("gets past the point where two edges only just meet", () => {
+    // At a radius of 156 the two lobes touch each other in the middle.
+    const start = heart();
+    for (const r of [157, 156, 155, 140]) {
+      const { model, ok } = reshape(start, start, "lobe", { r });
+      expect(ok).toBe(true);
+      expect(circle(model, "lobe").r).toBe(r);
+    }
+  });
+
+  it("has the same answer ready while a drag rests on one size", () => {
+    const start = roundedSquare();
+    const once = reshape(start, start, "ne", { r: 150 });
+    expect(reshape(start, once.model, "ne", { r: 150 }).model).toBe(once.model);
+    expect(circle(reshape(start, once.model, "ne", { r: 151 }).model, "ne").r).toBe(151);
+    expect(circle(reshape(start, once.model, "nw", { r: 151 }).model, "ne").r).toBe(110);
+    const elsewhere = roundedSquare(200);
+    expect(circle(reshape(elsewhere, elsewhere, "nw", { r: 151 }).model, "nw").cx).toBeCloseTo(410, 9);
+  });
+
   it("restores the start when the drag returns to it", () => {
     const start = ringWithDot();
     let shown = start;

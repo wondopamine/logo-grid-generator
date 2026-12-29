@@ -283,10 +283,10 @@ describe("solveModel", () => {
 
 describe("editShape", () => {
   const edits: [string, LogoModel, string, ShapePatch, string[]][] = [
-    ["resizing a corner only slides that corner", roundedSquare(), "ne", { r: 150 }, ["ne"]],
+    ["a corner that grows pushes its two edges out", roundedSquare(), "ne", { r: 150 }, ["ne", "nw", "right", "se", "top"]],
     ["dragging a corner takes its two edges along", roundedSquare(), "ne", { cx: 720, cy: 330 }, ["ne", "nw", "right", "se", "top"]],
     ["moving an edge slides the two corners on it", roundedSquare(), "top", { offset: -150 }, ["ne", "nw", "top"]],
-    ["resizing one half of an S leaves the size of the other", lineS(), "upper", { r: 200 }, ["upper"]],
+    ["resizing one half of an S leaves the size of the other", lineS(), "upper", { r: 200 }, ["lower", "upper"]],
     ["dragging one half of an S brings the other along", lineS(), "upper", { cx: 560, cy: 340 }, ["lower", "upper"]],
     ["moving a dot only cuts the ring elsewhere", ringWithDot(), "dot", { cx: 700, cy: 300 }, ["dot"]],
     ["resizing a hole leaves the ring alone", ringWithDot(), "inner", { r: 220 }, ["inner"]],
@@ -332,7 +332,7 @@ describe("editShape", () => {
   });
 
   it.each<[string, LogoModel, string, ShapePatch]>([
-    ["a corner larger than the square", roundedSquare(), "ne", { r: 600 }],
+    ["a corner larger than anything that can be drawn", roundedSquare(), "ne", { r: 30000 }],
     ["a corner dragged past its opposite", roundedSquare(), "ne", { cx: 200, cy: 310 }],
     ["an edge pushed through the far side", roundedSquare(), "top", { offset: -900 }],
     ["a radius of nothing", roundedSquare(), "ne", { r: 0 }],

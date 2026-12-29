@@ -3,7 +3,7 @@ import { buildLogoSvg } from "./export-svg";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist } from "./geometry";
 import { buildGuides, DEFAULT_GUIDES } from "./guides";
-import { adoptEdit, dropEdits, isEdited, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
+import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS } from "./proportions";
 import { editShape } from "./solver";
 import { rasterize, sketch } from "./test-raster";
@@ -58,7 +58,109 @@ describe("runPipeline", () => {
   });
 });
 
+describe("going back to a setting", () => {
+  it("costs nothing, whatever was tried in between", () => {
+    const upload = { ...image };
+    const start = runPipeline(upload, options);
+    const outline = runPipeline(upload, { ...options, trace: { ...options.trace, kind: "line" } }, start);
+    const coarse = runPipeline(upload, { ...options, detail: 0.2 }, outline);
+    const back = runPipeline(upload, options, coarse);
+    expect(coarse.trace).toBe(start.trace);
+    expect(back.trace).toBe(start.trace);
+    expect(back.fit).toBe(start.fit);
+    expect(runPipeline(upload, options).fit).toBe(start.fit);
+  });
+
+  it("tells emptied areas apart", () => {
+    const upload = { ...image };
+    const filling = (regionFill: Record<string, boolean>) => runPipeline(upload, { ...options, trace: { ...options.trace, regionFill } }).trace;
+    const emptied = filling({ a: false });
+    expect(filling({ a: true })).not.toBe(emptied);
+    expect(filling({})).not.toBe(emptied);
+    expect(filling({ a: false })).toBe(emptied);
+  });
+
+  it("remembers the last few results only", () => {
+    const upload = { ...image };
+    const start = runPipeline(upload, options);
+    for (let i = 0; i < 12; i++) runPipeline(upload, { ...options, detail: i / 100 });
+    const back = runPipeline(upload, options);
+    expect(back.trace).toBe(start.trace);
+    expect(back.fit).not.toBe(start.fit);
+  });
+});
+
+describe("pen width", () => {
+  const upload = sketch(lineS(), { size: 500 });
+  const golden: PipelineOptions = { ...options, proportions: { ...DEFAULT_PROPORTIONS, system: "golden" } };
+  const widths = (model: LogoModel) => model.layers.map((l) => l.strokeWidth);
+  let plain: PipelineRun;
+  beforeAll(() => {
+    plain = runPipeline(upload, options);
+  });
+
+  it("replaces the traced one everywhere, without tracing or fitting again", () => {
+    expect(plain.trace.kind).toBe("line");
+    const run = runPipeline(upload, { ...options, penWidth: 30 }, plain);
+    expect(run.trace).toBe(plain.trace);
+    expect(run.fit.model.shapes).toBe(plain.fit.model.shapes);
+    for (const model of [run.model, run.base.model, run.fit.model]) expect(widths(model)).toEqual([30]);
+    expect(isEdited(run)).toBe(false);
+    expect(widths(plain.model)).toEqual(widths(plain.fit.model));
+    expect(widths(runPipeline(upload, { ...options, penWidth: 30 }).model)).toEqual([30]);
+  });
+
+  it("goes back to the traced one", () => {
+    const run = runPipeline(upload, { ...options, penWidth: 30 }, plain);
+    const back = runPipeline(upload, { ...options, penWidth: null }, run);
+    expect(back.model).toEqual(plain.model);
+    expect(back.fit).toEqual(plain.fit);
+    expect(isEdited(back)).toBe(false);
+  });
+
+  it("is exactly what was asked for in a proportion system too", () => {
+    const scaled = runPipeline(upload, golden, plain);
+    const run = runPipeline(upload, { ...golden, penWidth: 31.7 }, scaled);
+    expect(widths(run.model)).toEqual([31.7]);
+    expect(run.model.shapes).toEqual(scaled.model.shapes);
+    expect(widths(dropEdits(run).model)).toEqual([31.7]);
+    expect(widths(relabel(run, run.model).model)).toEqual([31.7]);
+    const softer = { ...golden, penWidth: 31.7, proportions: { ...golden.proportions, strength: 0.4 } };
+    expect(widths(runPipeline(upload, softer, run).model)).toEqual([31.7]);
+    expect(runPipeline(upload, golden, run).model).toEqual(scaled.model);
+  });
+
+  it("changes without touching what was edited by hand", () => {
+    const scaled = runPipeline(upload, { ...golden, penWidth: 30 }, plain);
+    const [circle] = circles(scaled.model);
+    const edited = adoptEdit(scaled, editShape(scaled.model, circle.id, { r: circle.r * 1.05 }).model);
+    expect(widths(edited.base.model)).toEqual([30]);
+    const thinner = runPipeline(upload, { ...golden, penWidth: 12 }, edited);
+    expect(isEdited(thinner)).toBe(true);
+    expect(thinner.model.shapes).toEqual(edited.model.shapes);
+    for (const model of [thinner.model, thinner.base.model, thinner.fit.model]) expect(widths(model)).toEqual([12]);
+    expect(widths(dropEdits(thinner).model)).toEqual([12]);
+    const asTraced = runPipeline(upload, golden, thinner);
+    expect(asTraced.model.shapes).toEqual(edited.model.shapes);
+    expect(widths(asTraced.model)).toEqual(widths(runPipeline(upload, golden, plain).model));
+  });
+
+  it("means nothing to filled shapes", () => {
+    expect(runPipeline(image, { ...options, penWidth: 30 }, first).model).toEqual(first.model);
+  });
+});
+
 describe("hand edits", () => {
+  it("are kept however long ago the upload was read", () => {
+    const upload = { ...image };
+    const start = runPipeline(upload, options);
+    const edited = adoptEdit(start, start.model);
+    for (let i = 0; i < 10; i++) runPipeline(upload, { ...options, trace: { ...options.trace, regionFill: { [i]: true } } });
+    const next = runPipeline(upload, { ...options, proportions: { ...DEFAULT_PROPORTIONS, system: "golden" } }, edited);
+    expect(next.trace).toBe(start.trace);
+    expect(isEdited(next)).toBe(true);
+  });
+
   const edit = (run: PipelineRun, r: number) => {
     const dot = circles(run.model).at(-1)!;
     const result = editShape(run.model, dot.id, { r });

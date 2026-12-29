@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { drift } from "./drift";
-import { ringWithDot } from "./fixtures";
+import { lineS, ringWithDot } from "./fixtures";
 import { sampleLoop } from "./path";
 import { ARTWORK_SIZE, type LineShape, type LogoModel, type Loop, type TraceResult } from "./types";
 
@@ -116,6 +116,30 @@ describe("drift", () => {
     const two = { ...model, layers: [whole, { ...whole, id: "layer-1", color: "#ff0000" }] };
     expect(drift(traceOf(two), two)).toBeLessThan(0.05);
     expect(drift(traceOf(two), { ...two, layers: [whole, { ...two.layers[1], loops: [] }] })).toBeGreaterThan(100);
+  });
+
+  it("measures against the upload as it was before mirroring", () => {
+    const before = traceOf(bars([{ x: 300, y: 300, width: 400, height: 400 }, { x: 600, y: 200, width: 60, height: 40 }]));
+    const mirrored = bars([{ x: 300, y: 300, width: 400, height: 400 }]);
+    expect(drift({ ...traceOf(mirrored), source: before.layers }, mirrored)).toBeGreaterThan(50);
+  });
+
+  it("compares layers by name, because mirroring can remove one altogether", () => {
+    const model = bars([{ x: 300, y: 300, width: 200, height: 200 }]);
+    const [whole] = model.layers;
+    const gone = traceOf(bars([{ x: 600, y: 300, width: 100, height: 100 }])).layers[0];
+    const top = { ...model, layers: [{ ...whole, id: "layer-1" }] };
+    const trace = traceOf(top);
+    expect(drift({ ...trace, source: trace.layers }, top)).toBeLessThan(0.05);
+    expect(drift({ ...trace, source: [gone, ...trace.layers] }, top)).toBe(ARTWORK_SIZE);
+  });
+
+  it("counts what a line has gained or lost in width", () => {
+    const line = lineS();
+    const thicker = { ...line, layers: line.layers.map((l) => ({ ...l, strokeWidth: l.strokeWidth + 30 })) };
+    expect(drift(traceOf(line), line)).toBeLessThan(0.1);
+    expect(drift(traceOf(line), thicker)).toBeCloseTo(15, 0);
+    expect(drift(traceOf(thicker), line)).toBeCloseTo(15, 0);
   });
 
   it("does not claim more than the upload's pixels can show", () => {

@@ -20,10 +20,11 @@ import {
 } from "@/lib/construct/aim";
 import type { AddedRect, AddedShape } from "@/lib/construct/combine";
 import { dist } from "@/lib/construct/geometry";
+import { blockOf } from "@/lib/construct/groups";
 import { hitRect, hitShapes, innerReach, rimDepth, wholeCircles, type Grip } from "@/lib/construct/hit-test";
 import { isShown, sceneOf, type Scene } from "@/lib/construct/scene";
 import type { SnapContext, SnapHint } from "@/lib/construct/snap";
-import { findAdded, findCircle, FIRST_CIRCLE, FIRST_RECT, useStudio, type Drawing, type DrawTool, type NewShape } from "@/lib/construct/store";
+import { chosen, findAdded, findCircle, FIRST_CIRCLE, FIRST_RECT, useStudio, type Drawing, type DrawTool, type NewShape } from "@/lib/construct/store";
 import { snapRadius } from "@/lib/construct/proportions";
 import { PHI, type CircleShape, type LineShape, type Pt, type ShapePatch } from "@/lib/construct/types";
 
@@ -62,11 +63,25 @@ export interface StartPreview {
   hints: SnapHint[];
 }
 
-type Session =
+type Session = { pointer: number } & (
   | { kind: "pan"; from: Pt; view: View; moved: boolean; region: string | null; tap: string | null }
-  | { kind: "shape"; from: Pt; art: Pt; target: Target; part: DragPart; grip: Grip; click: string; moved: boolean; context: SnapContext | null }
+  | {
+      kind: "shape";
+      from: Pt;
+      art: Pt;
+      target: Target;
+      part: DragPart;
+      grip: Grip;
+      /** What letting go without a drag selects, or null when the press has done it. */
+      click: string | null;
+      /** Every shape that moves along with `target`, itself included, where they were at the start. */
+      crew: AddedShape[];
+      moved: boolean;
+      context: SnapContext | null;
+    }
   | { kind: "draw"; tool: DrawTool; from: Pt; start: Pt; context: SnapContext; id: string | null }
-  | { kind: "pinch"; art: Pt; gap: number; zoom: number };
+  | { kind: "pinch"; art: Pt; gap: number; zoom: number }
+);
 
 interface Grab {
   /** The shape a drag takes hold of. */
@@ -115,9 +130,11 @@ const following = (ids: string[], id: string): string => ids[(ids.indexOf(id) + 
 /**
  * What the pointer would take hold of at `p`: the handles of the selected shape, then
  * edges, then middles, then whatever the pointer is inside of, the smallest first.
+ * Several selected shapes have no handles. Anywhere on them moves them all.
  */
-function grabAt(drawing: Drawing, scene: Scene, selection: string | null, p: Pt, zoom: number, touch: boolean): Grab | null {
+function grabAt(drawing: Drawing, scene: Scene, held: string[], p: Pt, zoom: number, touch: boolean): Grab | null {
   const pointer = touch ? "touch" : "mouse";
+  const selection = held.length === 1 ? held[0] : null;
   const target = selection ? findTarget(drawing, selection) : null;
   const selected = target && target.kind !== "line" ? target : null;
   const fromSelected = selected ? dist(p, { x: selected.cx, y: selected.cy }) * zoom : Infinity;
@@ -139,6 +156,12 @@ function grabAt(drawing: Drawing, scene: Scene, selection: string | null, p: Pt,
     const click = selection && others.includes(selection) ? following(others, selection) : id;
     return { id, part: "center", distance, click };
   };
+  const edges = edgesAt(drawing, scene, findAdded(drawing, selection), p, REACH[pointer] / zoom);
+  if (held.length > 1) {
+    const edge = edges.find((h) => held.includes(h.id));
+    const over = edge?.id ?? inside.find((id) => held.includes(id));
+    if (over) return { id: over, part: "center", distance: 0, click: over };
+  }
 
   if (selected?.kind === "rect" && dist(p, turnHandle(selected, zoom)) * zoom <= CENTER_REACH[pointer]) {
     return { id: selected.id, part: "turn", distance: 0 };
@@ -148,11 +171,12 @@ function grabAt(drawing: Drawing, scene: Scene, selection: string | null, p: Pt,
   if (selected && !beyond && fromSelected <= Math.min(CENTER_REACH[pointer], Math.max(DOT[pointer], innerReach(selected) * zoom * 0.5))) {
     return move(selected.id, fromSelected);
   }
-  const edges = edgesAt(drawing, scene, findAdded(drawing, selection), p, REACH[pointer] / zoom);
-  const held = edges.findIndex((h) => h.id === selection);
-  if (held >= 0 || (edges.length > 0 && !(middles.length > 0 && middles[0].d < edges[0].distance * zoom))) {
-    const hit = edges[Math.max(0, held)];
-    return { ...hit, distance: hit.distance * zoom, ...(held >= 0 && { click: following(edges.map((h) => h.id), hit.id) }) };
+  const own = edges.findIndex((h) => h.id === selection);
+  if (own >= 0 || (edges.length > 0 && !(middles.length > 0 && middles[0].d < edges[0].distance * zoom))) {
+    const hit = edges[Math.max(0, own)];
+    // Clicking on goes through the other edges here, and then through what the pointer is inside of.
+    const under = [...new Set([...edges.map((h) => h.id), ...stack])];
+    return { ...hit, distance: hit.distance * zoom, ...(selection && under.includes(selection) && { click: following(under, selection) }) };
   }
   if (middles.length > 0) return move(middles[0].id, middles[0].d);
   // The logo's own circles have no inside to speak of, so a selected one can be moved from around its middle.
@@ -210,6 +234,8 @@ export function useCanvasPointer({
   const [cursor, setCursor] = useState<string>("default");
   const session = useRef<Session | null>(null);
   const touches = useRef(new Map<number, Pt>());
+  /** What was selected before the first finger came down. */
+  const untouched = useRef<string[]>([]);
 
   const local = (event: PointerEvent<SVGSVGElement>): Pt => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -248,7 +274,7 @@ export function useCanvasPointer({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const { current } = session;
-      if (!(current?.kind === "shape" && current.moved) && !(current?.kind === "draw" && current.id)) return;
+      if (current?.kind !== "shape" && current?.kind !== "draw") return;
       // While a shape hangs on the pointer the keyboard only serves the drag. Anything else would pull it out from under the hand.
       event.preventDefault();
       event.stopPropagation();
@@ -263,41 +289,52 @@ export function useCanvasPointer({
     if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
     const at = local(event);
     const touch = event.pointerType === "touch";
+    // A palm beside the pen, or a second button of the mouse, must not take over a drag that is under way.
+    if (session.current && session.current.pointer !== event.pointerId && !(touch && touches.current.has(session.current.pointer))) return;
     event.currentTarget.setPointerCapture(event.pointerId);
+    const { drawing, tool, select, pick, ...state } = useStudio.getState();
+    const held = chosen(state);
     if (touch) {
       touches.current.set(event.pointerId, at);
+      if (touches.current.size === 1) untouched.current = held;
       if (touches.current.size === 2) {
         release();
+        // The first finger had already selected what it came down on.
+        if (drawing) select(untouched.current[0] ?? null, untouched.current.slice(1));
         const [a, b] = [...touches.current.values()];
         const middle = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        session.current = { kind: "pinch", art: toArt(view, size, middle), gap: Math.max(1, dist(a, b)), zoom: view.zoom };
+        session.current = { pointer: event.pointerId, kind: "pinch", art: toArt(view, size, middle), gap: Math.max(1, dist(a, b)), zoom: view.zoom };
         return;
       }
       if (touches.current.size > 2) return;
     }
     if (event.button > 1) return;
-    const { drawing, selection, tool, select } = useStudio.getState();
     const art = toArt(view, size, at);
     const hand = panning || event.button === 1;
     if (!hand && drawing && scene && (tool === "circle" || tool === "rect")) {
       const context = snapContext(drawing, scene, null, reachOf(touch));
       const { at: start, hints } = startAt(tool, art, context, keysOf(event));
-      session.current = { kind: "draw", tool, from: at, start, context, id: null };
+      session.current = { pointer: event.pointerId, kind: "draw", tool, from: at, start, context, id: null };
       setPreview({ at: start, hints });
       return;
     }
     const region = tool === "regions" ? ((event.target as Element).getAttribute("data-region") ?? null) : null;
-    const grab = !hand && tool === "select" && drawing && scene ? grabAt(drawing, scene, selection, art, view.zoom, touch) : null;
+    const grab = !hand && tool === "select" && drawing && scene ? grabAt(drawing, scene, held, art, view.zoom, touch) : null;
     const target = grab && drawing ? findTarget(drawing, grab.id) : null;
-    const vague = grab?.loose || (touch && grab !== null && grab.id !== selection && grab.distance > FIRM_TOUCH);
-    if (!grab || !target || vague) {
-      session.current = { kind: "pan", from: at, view, moved: false, region, tap: grab ? (grab.click ?? grab.id) : null };
+    const vague = grab?.loose || (touch && grab !== null && !held.includes(grab.id) && grab.distance > FIRM_TOUCH);
+    if (!drawing || !grab || !target || vague) {
+      session.current = { pointer: event.pointerId, kind: "pan", from: at, view, moved: false, region, tap: grab ? (grab.click ?? grab.id) : null };
       if (hand) setCursor("grabbing");
       return;
     }
     const click = grab.click ?? grab.id;
-    if (click === grab.id) select(grab.id);
-    session.current = { kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, click, moved: false, context: null };
+    // A group moves as one, unless one of its shapes has been singled out.
+    const block = blockOf(drawing.custom, grab.id);
+    const whole = grab.part === "center" && !block.some((s) => held.includes(s.id));
+    const crew = held.length > 1 && held.includes(grab.id) ? drawing.custom.filter((s) => held.includes(s.id)) : whole ? block : [];
+    const now = click === grab.id && !held.includes(grab.id) && !event.shiftKey && !state.gathering;
+    if (now) pick(grab.id);
+    session.current = { pointer: event.pointerId, kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, click: now ? null : click, crew, moved: false, context: null };
   };
 
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
@@ -305,6 +342,7 @@ export function useCanvasPointer({
     const touch = event.pointerType === "touch";
     if (touch && touches.current.has(event.pointerId)) touches.current.set(event.pointerId, at);
     const current = session.current;
+    if (current && current.kind !== "pinch" && current.pointer !== event.pointerId) return;
     const store = useStudio.getState();
     const { drawing } = store;
     const art = toArt(view, size, at);
@@ -316,7 +354,7 @@ export function useCanvasPointer({
         setCursor("crosshair");
         return;
       }
-      const grab = panning || store.tool === "regions" ? null : grabAt(drawing, scene, store.selection, art, view.zoom, false);
+      const grab = panning || store.tool === "regions" ? null : grabAt(drawing, scene, chosen(store), art, view.zoom, false);
       store.setHover(grab?.id ?? null);
       setCursor(panning ? "grab" : grab && !grab.loose ? cursorFor(grab.part, grab.grip, findTarget(drawing, grab.id), art) : "default");
       return;
@@ -355,17 +393,26 @@ export function useCanvasPointer({
     }
 
     if (!drawing) return;
-    const { target, part } = current;
+    const { target, part, crew } = current;
     const own = findAdded(drawing, target.id) !== null;
+    const together = crew.length > 1;
     if (!current.moved) {
       current.moved = true;
-      store.select(target.id);
+      store.select(target.id, together ? crew.flatMap((s) => (s.id === target.id ? [] : [s.id])) : []);
       store.setHover(null);
-      store.beginDrag(DRAG_LABELS[target.kind][part] ?? "Move shape");
+      store.beginDrag(together ? "Move shapes" : (DRAG_LABELS[target.kind][part] ?? "Move shape"));
     }
     // What a shape can catch on is settled when the drag starts. The logo may shift along with it, and chasing that would make it tremble.
-    const context = (current.context ??= snapContext(drawing, sceneOf(drawing), target.id, reachOf(touch)));
+    const context = (current.context ??= snapContext(drawing, sceneOf(drawing), together ? crew.map((s) => s.id) : target.id, reachOf(touch)));
     const { patch, hints } = aim(current, own, art, context, keysOf(event));
+    if (together && target.kind !== "line") {
+      const to = patch as AddedPatch;
+      const [dx, dy] = [(to.cx ?? target.cx) - target.cx, (to.cy ?? target.cy) - target.cy];
+      store.dragShapes(Object.fromEntries(crew.map((s) => [s.id, { cx: s.cx + dx, cy: s.cy + dy }])));
+      setDrag({ id: target.id, part, at, resisting: false, hints });
+      setCursor("move");
+      return;
+    }
     const followed = store.dragShape(target.id, patch);
     const now = useStudio.getState().drawing;
     const circle = own || !now ? null : findCircle(now, target.id);
@@ -377,7 +424,7 @@ export function useCanvasPointer({
   const onPointerUp = (event: PointerEvent<SVGSVGElement>) => {
     touches.current.delete(event.pointerId);
     const current = session.current;
-    if (!current) return;
+    if (!current || (current.kind !== "pinch" && current.pointer !== event.pointerId)) return;
     if (current.kind === "pinch") {
       if (touches.current.size === 0) session.current = null;
       return;
@@ -393,13 +440,13 @@ export function useCanvasPointer({
     }
     if (current.kind === "shape") {
       if (current.moved) store.endGesture();
-      else store.select(current.click);
+      else if (current.click !== null) store.pick(current.click, event.shiftKey);
       return;
     }
     setCursor(panning ? "grab" : "default");
     if (current.moved) return;
     if (current.region) store.toggleRegion(current.region);
-    else if (store.tool === "select") store.select(current.tap);
+    else if (store.tool === "select") store.pick(current.tap, event.shiftKey);
   };
 
   return {
@@ -411,8 +458,8 @@ export function useCanvasPointer({
       onPointerMove,
       onPointerUp,
       onPointerCancel: (event: PointerEvent<SVGSVGElement>) => {
-        touches.current.delete(event.pointerId);
-        release();
+        const mine = touches.current.delete(event.pointerId) || session.current?.pointer === event.pointerId;
+        if (mine) release();
       },
       onPointerLeave: () => {
         if (session.current) return;

@@ -52,7 +52,10 @@ export interface TraceOptions {
   kind: SourceKind | "auto";
   /** 0..1. How large a break in a drawn outline is bridged. Outline only. */
   gapClose: number;
-  /** Left/right mirror symmetry. "auto" applies it to near-symmetric sketches and to exactly symmetric artwork. */
+  /**
+   * Left/right mirror symmetry. "auto" applies it to near-symmetric sketches and to exactly symmetric artwork.
+   * "on" applies it to anything: what is not nearly symmetric gets its left half copied over to the right.
+   */
   mirror: "auto" | "on" | "off";
   /** Outline only: user overrides of which enclosed regions are filled. */
   regionFill: Record<string, boolean>;
@@ -100,8 +103,15 @@ export interface TraceResult {
   imageBox: Box;
   /** Artboard units per upload pixel. Later stages do not trust detail finer than this. */
   pixelSize?: number;
-  /** `score` is 0..1 mirror overlap about the vertical axis at `x`. */
-  mirror: { x: number; score: number; applied: boolean };
+  /**
+   * `score` is 0..1 mirror overlap about the vertical axis at `x`.
+   * `reflected`: the left half was copied over, where a nearly symmetric drawing only has its halves evened out.
+   */
+  mirror: { x: number; score: number; applied: boolean; reflected?: boolean };
+  /** What the upload shows, wherever `layers` differ from it because they were mirrored. Matched to `layers` by id. */
+  source?: TracedLayer[];
+  /** Clean artwork only: small separate parts of the upload that are not in `layers`. Missing means none. */
+  leftOut?: number;
 }
 
 /** Thrown with a message that can be shown to the user as is. */
@@ -223,8 +233,13 @@ export interface ProportionReport {
   unit: number;
   /** Circle id -> how its radius reads in this system, e.g. "φ³" or "6u". */
   labels: Record<string, string>;
-  /** Circles whose radius is on the scale (within 0.5%), and circles in total. */
+  /** Circle id -> whether its centre is on lines or half lines of the grid both ways. Always true in the other systems, which have no places. */
+  placed: Record<string, boolean>;
+  /** Circles whose radius is on the scale (within 0.5%). */
   onScale: number;
+  /** Those of them whose centre is on the grid too. In the other systems the same as `onScale`. */
+  centred: number;
+  /** Circles that were counted. */
   total: number;
 }
 
@@ -318,6 +333,8 @@ export interface PresentationStyle {
   logoColor: string | null;
   /** The theme put `logoColor` in because the logo's own colours would vanish on it. It is not part of the logo. */
   standIn?: boolean;
+  /** The logo is meant to have one colour, and which one is left to the theme. */
+  followsTheme?: boolean;
   look: LogoLook;
   lineWidth: number;
   /** 0..1 */

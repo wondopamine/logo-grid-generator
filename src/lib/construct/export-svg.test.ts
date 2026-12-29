@@ -76,7 +76,7 @@ const guidesFor = (model: LogoModel, settings: GuideSettings = EVERYTHING) =>
     custom: [{ id: "mine", cx: 320, cy: 300, r: 70 }],
     hidden: new Set(),
     proportions: { system: "none", strength: 1, halfSteps: false, divisions: 24 },
-    report: { unit: 0, labels: { outer: "φ³" }, onScale: 0, total: 0 },
+    report: { unit: 0, labels: { outer: "φ³" }, placed: {}, onScale: 0, centred: 0, total: 0 },
   });
 
 const render = (model: LogoModel, input: Partial<Omit<ExportInput, "style">> & { style?: Partial<PresentationStyle> } = {}) =>
@@ -92,6 +92,37 @@ const render = (model: LogoModel, input: Partial<Omit<ExportInput, "style">> & {
   );
 
 const viewBox = (svg: Node) => svg.attributes.viewBox.split(" ").map(Number);
+
+describe("the sheet", () => {
+  const circle = (cx: number, r: number): GuideItem => ({ type: "circle", key: `${cx} ${r}`, role: "circle", cx, cy: 500, r });
+
+  it("is the artboard while everything fits on it", () => {
+    expect(viewBox(render(ringWithDot(), { guides: [circle(500, 480)] }))).toEqual([0, 0, 1000, 1000]);
+  });
+
+  it("grows evenly until circles that run past the artboard are whole", () => {
+    const [x, y, width, height] = viewBox(render(ringWithDot(), { guides: [circle(500, 480), circle(900, 260)] }));
+    expect(x).toBeLessThan(0);
+    expect(x + width).toBeGreaterThan(1160);
+    expect([x, width]).toEqual([y, height]);
+    expect(x + width / 2).toBe(500);
+  });
+
+  it("does not shrink the logo for the sake of an enormous circle", () => {
+    expect(viewBox(render(ringWithDot(), { guides: [circle(2000, 1700)] }))).toEqual([0, 0, 1000, 1000]);
+  });
+
+  it("covers a logo that was drawn past the artboard", () => {
+    const model = roundedSquare();
+    const far: LogoModel = {
+      ...model,
+      shapes: { big: { id: "big", kind: "circle", cx: 1000, cy: 500, r: 200 } },
+      layers: [{ ...model.layers[0], loops: [{ id: "a", closed: true, segments: [{ shape: "big", dir: 1 }], joints: [] }] }],
+    };
+    const [x, , width] = viewBox(render(far, { guides: [] }));
+    expect(x + width).toBeGreaterThan(1200);
+  });
+});
 
 describe("document", () => {
   it.each([

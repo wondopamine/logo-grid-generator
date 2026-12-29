@@ -4,6 +4,7 @@ import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist, distanceToShape, intersect, refreshJoints, smoothGap } from "./geometry";
 import { sampleLoop } from "./path";
 import { applyProportions, describeProportions, distinctCircles, snapRadius } from "./proportions";
+import { nearestStep, stepFrom } from "./scale";
 import { mirrorShape, solveModel } from "./solver";
 import { seeded } from "./test-raster";
 import { PHI, type CircleShape, type LineShape, type LogoModel, type ProportionOptions, type Pt, type Shape, type TraceResult } from "./types";
@@ -393,6 +394,27 @@ describe("grid proportions", () => {
     expect(shift(heart(), model)).toBeLessThan(CELL / 2);
   });
 
+  it.each<[string, () => LogoModel, number, number]>([
+    ["a sloppy ring", sloppyRing, 24, 6],
+    ["a line", lineS, 24, 8],
+    ["a heart", heart, 32, 6],
+  ])("finds radii and centres that are on the grid together: %s", (_, logo, divisions, most) => {
+    const drawn = logo();
+    const { model, report } = apply(drawn, { ...grid, divisions });
+    const total = circles(drawn).length;
+    expect(report).toMatchObject({ onScale: total, centred: total, total });
+    for (const c of circles(model)) for (const v of [c.cx, c.cy]) expect(offWhole((2 * (v - 500) * divisions) / 640)).toBeLessThan(1e-6);
+    expectSound(model);
+    expect(shift(drawn, model)).toBeLessThan(most);
+  });
+
+  it("leaves a centre off the grid rather than bend the logo out of shape, and says so", () => {
+    const { model, report } = apply(heart(), grid);
+    expect(report).toMatchObject({ onScale: 4, centred: 2, total: 4 });
+    expect(report.placed).toEqual({ left: true, right: true, "left-side": false, "right-side": false });
+    expect(shift(heart(), model)).toBeLessThan(CELL / 2);
+  });
+
   it("puts the corners of a triangle on the grid", () => {
     const drawn = rounded([[500, 176, 0], [822, 806, 0], [178, 806, 0]]);
     const { model } = apply(drawn, grid);
@@ -521,6 +543,7 @@ describe("random logos", () => {
     const distinct = distinctCircles(circles(moved));
     expect(report.total).toBe(distinct.length);
     expect(report.onScale).toBe(distinct.filter((c) => report.labels[c.id]).length);
+    expect(report.centred).toBe(distinct.filter((c) => report.labels[c.id] && report.placed[c.id]).length);
     expect(report.unit).toBeGreaterThan(0);
     return { moved, report };
   };
@@ -555,7 +578,7 @@ describe("describeProportions", () => {
   it("reads any model on a fixed scale and names no circle that is off it", () => {
     const unit = 300 / PHI ** 2;
     const model = together(disc("a", 500, 500, unit * PHI ** 3), disc("b", 500, 500, unit * PHI * 1.004), disc("c", 500, 500, unit * 1.2), disc("d", 500, 500, unit / PHI));
-    expect(describeProportions(model, golden, unit)).toEqual({ unit, labels: { a: "φ³", b: "φ", d: "1/φ" }, onScale: 3, total: 4 });
+    expect(describeProportions(model, golden, unit)).toEqual({ unit, labels: { a: "φ³", b: "φ", d: "1/φ" }, placed: { a: true, b: true, c: true, d: true }, onScale: 3, centred: 3, total: 4 });
   });
 
   it("writes half steps with a root", () => {
@@ -576,8 +599,33 @@ describe("describeProportions", () => {
 
   it("gives plain radii when no system is chosen", () => {
     const model = together(disc("a", 500, 500, 185.4), disc("b", 500, 500, 20));
-    expect(describeProportions(model, none)).toEqual({ unit: 0, labels: { a: "R 185", b: "R 20" }, onScale: 0, total: 2 });
+    expect(describeProportions(model, none)).toEqual({ unit: 0, labels: { a: "R 185", b: "R 20" }, placed: { a: true, b: true }, onScale: 0, centred: 0, total: 2 });
     expect(apply(model, none).model).toBe(model);
+  });
+
+  it("does not take a circle for one on the grid because its radius is", () => {
+    const model = together(disc("low", 511, 487, 6 * CELL), disc("near", 511, 489.9, 6 * CELL), disc("middle", 500, 500, 6 * CELL), disc("half", 500 - 1.5 * CELL, 500 + 4 * CELL, 100));
+    const report = describeProportions(model, grid);
+    expect(report).toMatchObject({ onScale: 3, centred: 1, total: 4 });
+    expect(report.placed).toEqual({ low: false, near: false, middle: true, half: true });
+    // The other systems have no places.
+    expect(describeProportions(model, golden, 6 * CELL)).toMatchObject({ onScale: 3, centred: 3, placed: { low: true, near: true } });
+  });
+
+  it("allows a traced centre the same small remainder as a traced radius, and a drawn one none", () => {
+    const model = disc("a", 500 + 0.015 * CELL, 500, 6 * CELL);
+    expect(describeProportions(model, grid).centred).toBe(1);
+    expect(describeProportions(model, grid, undefined, () => true)).toMatchObject({ onScale: 1, centred: 0, placed: { a: false } });
+  });
+
+  it("leaves circles out of the count that are counted elsewhere", () => {
+    const model = together(disc("a", 500, 500, 100 * PHI), disc("corner", 300, 300, 20), disc("b", 500, 500, 117));
+    const report = describeProportions(model, golden, 100, undefined, (id) => id !== "corner");
+    expect(report).toMatchObject({ onScale: 1, centred: 1, total: 2 });
+    expect(Object.keys(report.placed)).toEqual(["a", "corner", "b"]);
+    // A corner on the same circle does not hide one that does count.
+    const covered = together(disc("corner", 500, 500, 100), disc("a", 500, 500, 100));
+    expect(describeProportions(covered, golden, 100, undefined, (id) => id !== "corner")).toMatchObject({ onScale: 1, total: 1 });
   });
 
   it("finds the scale by itself", () => {
@@ -616,5 +664,61 @@ describe("snapRadius", () => {
   it("does nothing without a scale", () => {
     expect(snapRadius(123.4, none, 100)).toBe(123.4);
     expect(snapRadius(123.4, golden, 0)).toBe(123.4);
+  });
+});
+
+describe("stepFrom", () => {
+  const walk = (r: number, direction: 1 | -1, options: ProportionOptions, unit: number, most = 20) => {
+    const steps: number[] = [];
+    for (let next = stepFrom(r, direction, options, unit); next !== null && steps.length < most; next = stepFrom(next, direction, options, unit)) steps.push(next);
+    return steps;
+  };
+
+  it("goes up and down the golden scale", () => {
+    expect(stepFrom(100, 1, golden, 100)).toBeCloseTo(100 * PHI, 9);
+    expect(stepFrom(100, -1, golden, 100)).toBeCloseTo(100 / PHI, 9);
+    expect(stepFrom(100, 1, halves, 100)).toBeCloseTo(100 * Math.sqrt(PHI), 9);
+    expect(stepFrom(120, 1, golden, 100)).toBeCloseTo(100 * PHI, 9);
+    expect(stepFrom(120, -1, golden, 100)).toBeCloseTo(100, 9);
+  });
+
+  it("counts half modules up to ten and whole ones from there", () => {
+    expect(walk(9 * 20, 1, grid, 20, 5)).toEqual([190, 200, 220, 240, 260]);
+    expect(walk(12 * 20, -1, grid, 20, 5)).toEqual([220, 200, 190, 180, 170]);
+    expect(stepFrom(20 * 10.3, -1, grid, 20)).toBe(200);
+    expect(stepFrom(20 * 10.3, 1, grid, 20)).toBe(220);
+  });
+
+  it("ends at the smallest step instead of leaving the scale", () => {
+    expect(walk(80, -1, { ...grid, divisions: 8 }, 80)).toEqual([40]);
+    expect(stepFrom(3, -1, grid, 20)).toBeNull();
+    expect(stepFrom(3, 1, grid, 20)).toBe(10);
+    expect(stepFrom(2.6, -1, golden, 2.6)).toBeNull();
+    expect(walk(100, -1, golden, 100).at(-1)).toBeGreaterThan(2);
+  });
+
+  it("starts a circle that reads as being on a step from there", () => {
+    expect(stepFrom(100.3, -1, golden, 100)).toBeCloseTo(100 / PHI, 9);
+    expect(stepFrom(99.7, 1, golden, 100)).toBeCloseTo(100 * PHI, 9);
+    expect(stepFrom(100.3, 1, grid, 20)).toBe(110);
+  });
+
+  it("has nowhere to go without a scale", () => {
+    expect(stepFrom(100, 1, none, 0)).toBeNull();
+    expect(stepFrom(100, 1, golden, 0)).toBeNull();
+  });
+
+  it("always gives a step of the scale, and none in between is left out", () => {
+    const random = seeded(5);
+    for (let round = 0; round < 400; round++) {
+      const options = [golden, halves, grid][round % 3];
+      const unit = 5 + 60 * random();
+      const r = 2 + 500 * random() ** 2;
+      const up = stepFrom(r, 1, options, unit)!;
+      expect(up).toBeGreaterThan(r);
+      expect(nearestStep(up, options, unit)).toBeCloseTo(up, 9);
+      const back = stepFrom(up, -1, options, unit);
+      if (back !== null) expect(back).toBeLessThanOrEqual(r * 1.005 + 0.02 * unit);
+    }
   });
 });

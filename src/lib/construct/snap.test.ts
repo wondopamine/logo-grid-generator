@@ -64,4 +64,22 @@ describe("resizing a circle", () => {
     expect(s.hints.map((h) => h.kind)).toContain("tangent");
     expect(snapResize({ x: 200, y: 200 }, 77, ctx()).hints).toEqual([]);
   });
+
+  it("takes the next best stop when the nearest one does not come about", () => {
+    // From here the rim reaches a at 100, and at 97 it is as large as another circle.
+    const near = ctx({ shapes: [a, { ...b, cx: 900, r: 97 }] });
+    const from = { x: 600, y: 500 };
+    expect(snapResize(from, 98, near).r).toBeCloseTo(97, 9);
+    const only = (kind: string) => snapResize(from, 98, near, (_, hints) => hints.filter((h) => h.kind === kind));
+    expect(only("tangent").r).toBeCloseTo(100, 9);
+    expect(only("scale")).toEqual({ r: 98, hints: [] });
+  });
+
+  it("leaves a strict scale for a touch, but not to be lined up", () => {
+    const rim = { x: 600, y: 668 };
+    expect(snapResize(rim, 30, ctx({ ends: new Map([["floor", [[{ x: 0, y: 700 }, { x: 300, y: 700 }]]]]) })).hints).toMatchObject([{ kind: "aligned" }]);
+    const strict = ctx({ strictScale: true, ends: new Map([["floor", [[{ x: 0, y: 700 }, { x: 300, y: 700 }]]]]) });
+    expect(snapResize(rim, 30, strict).hints).toEqual([]);
+    expect(snapResize({ ...rim, x: 200 }, 30, strict).hints).toMatchObject([{ kind: "tangent" }]);
+  });
 });

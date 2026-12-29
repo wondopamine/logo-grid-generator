@@ -20,6 +20,8 @@ export interface PipelineOptions {
   /** null follows the engine's own suggestion for this upload. */
   detail: number | null;
   proportions: ProportionOptions;
+  /** How thick the lines of a line logo are, in artboard units. null or missing leaves them as traced. */
+  penWidth?: number | null;
 }
 
 export interface PipelineRun {
@@ -73,18 +75,77 @@ function runEmpty(options: PipelineOptions): PipelineRun {
   return { image: null, options, trace: EMPTY_TRACE, detail: 0, fit: EMPTY_FIT, base: EMPTY_FIT, model, report };
 }
 
+const REMEMBERED = 8;
+/** What was lately made of each image and each trace, newest first, so that going back to a setting is instant. */
+const traces = new WeakMap<RasterImage, { options: TraceOptions; trace: TraceResult }[]>();
+const fits = new WeakMap<TraceResult, { detail: number; fit: FitResult }[]>();
+
+/** The entry of `key` that matches, moved to the front, or else a new one. */
+function recall<K extends object, T>(memory: WeakMap<K, T[]>, key: K, matches: (entry: T) => boolean, make: () => T): T {
+  const entries = memory.get(key) ?? [];
+  const entry = entries.find(matches) ?? make();
+  memory.set(key, [entry, ...entries.filter((e) => e !== entry)].slice(0, REMEMBERED));
+  return entry;
+}
+
+const traceOf = (image: RasterImage, options: TraceOptions) =>
+  recall(
+    traces,
+    image,
+    (entry) => sameTraceOptions(entry.options, options),
+    () => ({ options, trace: traceImage(image, options) }),
+  ).trace;
+
+const fitOf = (trace: TraceResult, detail: number) =>
+  recall(
+    fits,
+    trace,
+    (entry) => entry.detail === detail,
+    () => ({ detail, fit: fitTrace(trace, { detail }) }),
+  ).fit;
+
+/** A width, or the layers to take it from by name. */
+type Pen = number | { id: string; strokeWidth: number }[];
+
+const penOf = (options: PipelineOptions) => options.penWidth ?? null;
+
+function withPen(model: LogoModel, pen: Pen): LogoModel {
+  const widthOf = (id: string) => (typeof pen === "number" ? pen : pen.find((l) => l.id === id)?.strokeWidth);
+  return { ...model, layers: model.layers.map((l) => (l.mode === "stroke" ? { ...l, strokeWidth: widthOf(l.id) ?? l.strokeWidth } : l)) };
+}
+
+const redraw = (fit: FitResult, pen: Pen): FitResult => ({ ...fit, model: withPen(fit.model, pen) });
+
+/** The proportion stage. It leaves a width that was asked for as it is. */
+function proportioned(base: FitResult, options: PipelineOptions) {
+  const pen = penOf(options);
+  const { model, report } = applyProportions(base, options.proportions);
+  return { model: pen === null ? model : withPen(model, pen), report };
+}
+
+/** Another pen and nothing else, so that a shape edited by hand stays where it is. */
+function changePen(run: PipelineRun, pen: number | null): PipelineRun {
+  const fit = redraw(run.fit, pen ?? run.trace.layers);
+  const drawn = pen ?? applyProportions(fit, run.options.proportions).model.layers;
+  const base = isEdited(run) ? redraw(run.base, drawn) : fit;
+  return { ...run, options: { ...run.options, penWidth: pen }, fit, base, model: withPen(run.model, drawn) };
+}
+
 /** Throws TraceError when the upload holds nothing usable. */
 export function runPipeline(image: RasterImage | null, options: PipelineOptions, previous?: PipelineRun | null): PipelineRun {
   if (!image) return runEmpty(options);
-  const before = previous?.image === image ? previous : null;
-  const trace = before && sameTraceOptions(before.options.trace, options.trace) ? before.trace : traceImage(image, options.trace);
+  const pen = penOf(options);
+  const same = previous?.image === image && sameTraceOptions(previous.options.trace, options.trace) ? previous : null;
+  const trace = same?.trace ?? traceOf(image, options.trace);
   const detail = options.detail ?? defaultDetail(trace);
-  const fit = before && before.trace === trace && before.detail === detail ? before.fit : fitTrace(trace, { detail });
-  const base = before && before.fit === fit ? before.base : fit;
-  if (before && before.base === base && sameProportions(before.options.proportions, options.proportions)) {
-    return { ...before, options };
+  if (same?.detail === detail) {
+    const before = penOf(same.options) === pen ? same : changePen(same, pen);
+    if (sameProportions(before.options.proportions, options.proportions)) return { ...before, options };
+    return { ...before, options, ...proportioned(before.base, options) };
   }
-  return { image, options, trace, detail, fit, base, ...applyProportions(base, options.proportions) };
+  const fitted = fitOf(trace, detail);
+  const fit = pen === null ? fitted : redraw(fitted, pen);
+  return { image, options, trace, detail, fit, base: fit, ...proportioned(fit, options) };
 }
 
 /** The outline of a model, as if it had just been traced. */
@@ -113,5 +174,5 @@ export const isEdited = (run: PipelineRun): boolean => run.base !== run.fit;
 
 /** Back to what the machine made of the upload, in the current proportion system. */
 export function dropEdits(run: PipelineRun): PipelineRun {
-  return { ...run, base: run.fit, ...applyProportions(run.fit, run.options.proportions) };
+  return { ...run, base: run.fit, ...proportioned(run.fit, run.options) };
 }

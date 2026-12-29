@@ -7,6 +7,9 @@ import type { CircleShape, GuideItem, LogoModel, Pt } from "./types";
 
 export type HitPart = "center" | "rim" | "line";
 
+/** Artboard units. */
+const ON_OUTLINE = 0.5;
+
 export interface Hit {
   id: string;
   part: HitPart;
@@ -58,6 +61,9 @@ export function hitShapes(p: Pt, model: LogoModel, guides: GuideItem[], extra: C
     .map(([id, distance]): Hit => ({ id, part: model.shapes[id]?.kind === "line" ? "line" : "rim", distance }))
     .sort((a, b) => a.distance - b.distance);
 }
+
+/** Whether `id` draws the logo's outline at `p`, and not only the construction around it. */
+export const drawsAt = (model: LogoModel, id: string, p: Pt): boolean => (outlineDistances(model, p).get(id) ?? Infinity) < ON_OUTLINE;
 
 /** SVG path of every stretch of outline that `id` draws. */
 export function shapeOutline(model: LogoModel, id: string): string {

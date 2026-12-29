@@ -1,6 +1,7 @@
 /** Left-right mirror symmetry: finding the axis, judging it, and making it exact. */
+import { pathLength } from "./contour";
 import { makeField, sampleField, type Field } from "./raster";
-import type { Pt } from "./types";
+import type { Pt, TracedPath } from "./types";
 
 export interface MirrorAxis {
   /** Pixel columns x and `sum - x` mirror each other, so mirroring never needs interpolation. */
@@ -12,9 +13,15 @@ export interface MirrorAxis {
 /** The axis lies at this x, in pixel coordinates. */
 export const axisX = (axis: MirrorAxis) => (axis.sum + 1) / 2;
 
-/** Best vertical axis for the area where `field` exceeds `level`. */
-export function findAxis(field: Field, level: number): MirrorAxis {
-  const { width, height, data } = field;
+interface Extent {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** Null when nothing exceeds `level`. */
+function extentOf({ width, height, data }: Field, level: number): Extent | null {
   let x0 = width;
   let x1 = -1;
   let y0 = height;
@@ -28,31 +35,37 @@ export function findAxis(field: Field, level: number): MirrorAxis {
       if (y > y1) y1 = y;
     }
   }
-  if (x1 < 0) return { sum: width - 1, score: 0 };
+  return x1 < 0 ? null : { x0, y0, x1, y1 };
+}
 
-  /** Overlap about `sum`, looking at every `skip`-th pixel both ways. */
-  const overlap = (sum: number, skip: number): number => {
-    let both = 0;
-    let either = 0;
-    for (let y = y0; y <= y1; y += skip) {
-      const o = y * width;
-      for (let x = Math.min(x0, sum - x1); x * 2 <= sum; x += skip) {
-        const left = x >= x0 && x <= x1 && data[o + x] > level;
-        const m = sum - x;
-        const right = m >= x0 && m <= x1 && data[o + m] > level;
-        if (left && right) both++;
-        if (left || right) either++;
-      }
+/** Overlap about `sum`, looking at every `skip`-th pixel both ways. */
+function overlap({ width, data }: Field, level: number, { x0, y0, x1, y1 }: Extent, sum: number, skip: number): number {
+  let both = 0;
+  let either = 0;
+  for (let y = y0; y <= y1; y += skip) {
+    const o = y * width;
+    for (let x = Math.min(x0, sum - x1); x * 2 <= sum; x += skip) {
+      const left = x >= x0 && x <= x1 && data[o + x] > level;
+      const m = sum - x;
+      const right = m >= x0 && m <= x1 && data[o + m] > level;
+      if (left && right) both++;
+      if (left || right) either++;
     }
-    return either ? both / either : 0;
-  };
+  }
+  return either ? both / either : 0;
+}
 
+/** Best vertical axis for the area where `field` exceeds `level`. */
+export function findAxis(field: Field, level: number): MirrorAxis {
+  const extent = extentOf(field, level);
+  if (!extent) return { sum: field.width - 1, score: 0 };
+  const { x0, x1 } = extent;
   const middle = x0 + x1;
   const range = Math.round((x1 - x0) * 0.24);
   const search = (centre: number, span: number, step: number, skip: number): MirrorAxis => {
     let best = { sum: centre, score: -1 };
     for (let d = -span; d <= span; d += step) {
-      const score = overlap(centre + d, skip);
+      const score = overlap(field, level, extent, centre + d, skip);
       // Prefer the middle of the artwork when several axes do equally well.
       if (score > best.score + 1e-4 || (score > best.score - 1e-4 && Math.abs(centre + d - middle) < Math.abs(best.sum - middle))) {
         best = { sum: centre + d, score };
@@ -63,7 +76,57 @@ export function findAxis(field: Field, level: number): MirrorAxis {
   const skip = Math.max(1, Math.round((x1 - x0) / 150));
   const coarse = search(middle, range - (range % skip), skip, skip);
   const fine = search(coarse.sum, skip * 2, 1, Math.max(1, skip >> 1));
-  return { sum: fine.sum, score: overlap(fine.sum, 1) };
+  return { sum: fine.sum, score: overlap(field, level, extent, fine.sum, 1) };
+}
+
+/** Halves of a run of ink or paper narrower than this share of the artwork are slivers. */
+const SLIVER = 0.03;
+
+/**
+ * Rows in which a fold would leave a hair of ink or paper down the middle, the end of something
+ * that lies on the other side, less those with a thin line or gap that belongs in the middle.
+ */
+function slivers({ width, data }: Field, level: number, { x0, y0, x1, y1 }: Extent, sum: number): number {
+  const most = (x1 - x0) * SLIVER;
+  const near = Math.floor(sum / 2);
+  let rows = 0;
+  for (let y = y0; y <= y1; y++) {
+    const o = y * width;
+    const ink = data[o + near] > level;
+    let left = 1;
+    while (left <= most && data[o + near - left] > level === ink) left++;
+    if (left > most) continue;
+    let right = 0;
+    while (right <= 3 * left && near + right + 1 < width && data[o + near + right + 1] > level === ink) right++;
+    rows += right > 3 * left ? 1 : -1;
+  }
+  return rows;
+}
+
+/**
+ * Where to fold artwork that has no symmetry of its own: in the middle, unless `best` is
+ * clearly the axis of its body, as with a cup whose handle sticks out on one side. A little
+ * to the side of that if it saves a sliver. `layers` are the parts of `whole` by colour.
+ */
+export function foldAxis(whole: Field, layers: Field[], level: number, best: MirrorAxis): MirrorAxis {
+  const extent = extentOf(whole, level);
+  if (!extent) return best;
+  const { x0, x1 } = extent;
+  const middle = x0 + x1;
+  const body = best.score > 0.7 && best.score > overlap(whole, level, extent, middle, 1) + 0.08;
+  const start = body ? best.sum : middle;
+  let sum = start;
+  let least = Infinity;
+  // In half pixels. Less than a sliver, or making one wider would do as well as avoiding it.
+  const reach = Math.round((x1 - x0) * SLIVER);
+  for (let k = 0; k <= 2 * reach; k++) {
+    const shift = k % 2 ? (k + 1) / 2 : -k / 2;
+    const cost = Math.abs(shift) + layers.reduce((rows, layer) => rows + slivers(layer, level, extent, start + shift), 0);
+    if (cost >= least) continue;
+    least = cost;
+    sum = start + shift;
+  }
+  return { sum, score: overlap(whole, level, extent, sum, 1) };
 }
 
 /** The small turn about (x, y), in radians, that stands a leaning shape upright. */
@@ -147,6 +210,53 @@ export function symmetrize(distance: Field, axis: MirrorAxis): Field {
     }
   }
   return out;
+}
+
+/** The left half of a field and its mirror image. */
+export function reflectField({ width, height, data }: Field, axis: MirrorAxis): Field {
+  const out = makeField(axis.sum + 1, height);
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < out.width; x++, i++) out.data[i] = data[y * width + Math.min(x, axis.sum - x)];
+  }
+  return out;
+}
+
+/** The part of some lines left of `x` and its mirror image, joined where a line runs through the axis. Ends shorter than `least` are dropped. */
+export function reflectLines(paths: TracedPath[], x: number, least: number): TracedPath[] {
+  const mirrored = (points: Pt[]) => points.map((p) => ({ x: 2 * x - p.x, y: p.y })).reverse();
+  return paths.flatMap(({ points, closed }) =>
+    leftPieces(points, closed, x).flatMap((piece): TracedPath[] => {
+      if (pathLength(piece.points, piece.closed) < least) return [];
+      const [starts, ends] = [piece.points[0].x === x, piece.points[piece.points.length - 1].x === x];
+      const back = mirrored(piece.points);
+      if (piece.closed || (!starts && !ends)) return [piece, { points: back, closed: piece.closed }];
+      if (starts && ends) return [{ points: [...piece.points, ...back.slice(1, -1)], closed: true }];
+      return [{ points: ends ? [...piece.points, ...back.slice(1)] : [...back, ...piece.points.slice(1)], closed: false }];
+    }),
+  );
+}
+
+/** What of a line lies left of `x`. Pieces that were cut end exactly on the axis. */
+function leftPieces(points: Pt[], closed: boolean, x: number): TracedPath[] {
+  const outside = points.findIndex((p) => p.x > x);
+  if (outside < 0) return [{ points, closed }];
+  const line = closed ? [...points.slice(outside), ...points.slice(0, outside + 1)] : points;
+  const pieces: Pt[][] = [];
+  let piece: Pt[] = [];
+  line.forEach((p, i) => {
+    const before = line[i - 1];
+    if (i > 0 && p.x > x !== before.x > x) {
+      const y = before.y + ((p.y - before.y) * (x - before.x)) / (p.x - before.x);
+      piece.push({ x, y });
+      if (p.x > x) {
+        pieces.push(piece);
+        piece = [];
+      }
+    }
+    if (p.x <= x) piece.push(p);
+  });
+  if (piece.length > 1) pieces.push(piece);
+  return pieces.map((part) => ({ points: part, closed: false }));
 }
 
 /**

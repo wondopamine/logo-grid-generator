@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ringWithDot } from "./fixtures";
+import { ringWithDot, roundedSquare } from "./fixtures";
 import { modelBounds } from "./path";
 import { sceneOf } from "./scene";
-import { findCircle, useStudio, type NewShape } from "./store";
+import { chosen, findAdded, findCircle, useStudio, type NewShape } from "./store";
 import { blank, rasterize, sketch } from "./test-raster";
 import type { CircleShape, RasterImage } from "./types";
 
@@ -112,6 +112,19 @@ describe("history", () => {
     expect(state().drawing!.style).toMatchObject({ logoColor: "#ffffff", standIn: false });
   });
 
+  it("keeps a logo in one colour readable on every theme, until a colour is picked", () => {
+    const colour = () => state().drawing!.style.logoColor;
+    state().setTheme("white");
+    state().setStyle({ logoColor: "#17181c", followsTheme: true });
+    state().setTheme("night");
+    expect(colour()).toBe("#edeef0");
+    state().setTheme("paper");
+    expect(colour()).toBe("#17181c");
+    state().setStyle({ logoColor: "#123456" });
+    state().setTheme("night");
+    expect(colour()).toBe("#123456");
+  });
+
   it("forgets a cancelled drag", () => {
     const before = state().drawing;
     const [dot] = circles();
@@ -209,7 +222,7 @@ describe("added circles and hidden guides", () => {
     const before = circles().at(-1)!;
     state().addCircle({ x: 500, y: 500 }, before.r);
     const id = state().selection!;
-    state().stepRadius(id, -1);
+    state().stepSize(id, -1);
     expect(findCircle(state().drawing!, id)!.r / before.r).toBeCloseTo(0.618, 2);
   });
 });
@@ -391,5 +404,217 @@ describe("shapes on top of an upload", () => {
     expect(drawn).toHaveLength(1);
     state().toggleHidden("added-1");
     expect(sceneOf(state().drawing!).guides.some((g) => g.type === "circle" && g.shapeId === "added-1")).toBe(false);
+  });
+});
+
+describe("overlaps", () => {
+  const circle = (cx: number, cy = 500, r = 100): NewShape => ({ kind: "circle", cx, cy, r });
+  const box = () => {
+    const { x, y, width, height } = modelBounds(sceneOf(state().drawing!).model);
+    return [x, y, x + width, y + height].map((v) => Math.round(v * 10) / 10);
+  };
+  /** As with a drawing tool in hand: nothing is selected, so it is about the next shape. */
+  const nextOp = (op: "add" | "intersect") => {
+    state().select(null);
+    state().setOp(op);
+  };
+  /** Two circles of which only the common part is kept. */
+  const leaf = (cx: number) => {
+    nextOp("add");
+    const a = state().addShape(circle(cx - 50))!;
+    nextOp("intersect");
+    const b = state().addShape(circle(cx + 50))!;
+    return [a, b];
+  };
+
+  beforeEach(() => {
+    useStudio.setState(pristine, true);
+    state().openBlank();
+  });
+
+  it("lets two leaves stand side by side", () => {
+    leaf(250);
+    expect(box()).toEqual([200, 413.4, 300, 586.6]);
+    leaf(750);
+    expect(box()).toEqual([200, 413.4, 800, 586.6]);
+    expect(state().drawing!.custom.map((c) => c.group)).toEqual(["overlap-1", "overlap-1", "overlap-2", "overlap-2"]);
+  });
+
+  it("mirrors a leaf as a whole", () => {
+    const [a, b] = leaf(250);
+    state().pick(null);
+    state().pick(a);
+    expect(chosen(state())).toEqual([a, b]);
+    state().duplicate(chosen(state()), true);
+    expect(box()).toEqual([200, 413.4, 800, 586.6]);
+    expect(state().past.at(-1)!.label).toBe("Mirror overlap");
+    expect(chosen(state())).toHaveLength(2);
+    state().undo();
+    expect(box()).toEqual([200, 413.4, 300, 586.6]);
+  });
+
+  it("wipes nothing out while an intersecting shape is on its way to what it is for", () => {
+    leaf(250);
+    nextOp("add");
+    state().addShape(circle(700));
+    nextOp("intersect");
+    state().beginDrag("Add circle");
+    const id = state().addShape(circle(850, 500, 5))!;
+    expect(box()).toEqual([200, 400, 800, 600]);
+    state().dragShape(id, { r: 100 });
+    expect(box()).toEqual([200, 400, 800, 600].map((v, i) => (i === 1 ? 413.4 : i === 3 ? 586.6 : v)));
+    state().dragShape(id, { r: 20 });
+    expect(box()).toEqual([200, 400, 800, 600]);
+    state().dragShape(id, { r: 100 });
+    state().endGesture();
+    expect(state().drawing!.custom.map((c) => c.group)).toEqual(["overlap-1", "overlap-1", "overlap-2", "overlap-2"]);
+    state().undo();
+    expect(state().drawing!.custom).toHaveLength(3);
+  });
+
+  it("can be cut out of the logo", () => {
+    state().addShape({ kind: "rect", cx: 500, cy: 500, width: 600, height: 600, radius: 0, angle: 0 });
+    // Drawn apart, so that it does not take the square into the overlap.
+    nextOp("add");
+    const a = state().addShape(circle(1100))!;
+    nextOp("intersect");
+    const b = state().addShape(circle(1200))!;
+    state().select(a, [b]);
+    state().setOp("cut");
+    expect(box()).toEqual([200, 200, 800, 800]);
+    state().setShapes({ [a]: { cx: 750 }, [b]: { cx: 850 } }, "Move shapes");
+    const { layers } = sceneOf(state().drawing!).model;
+    expect(layers.flatMap((l) => l.loops).flatMap((l) => l.segments).filter((s) => s.shape.startsWith("added-") && !s.shape.includes(":")).length).toBeGreaterThan(0);
+    expect(state().op).toBe("intersect");
+  });
+
+  it("takes one shape out of the group with a second click", () => {
+    const [a, b] = leaf(500);
+    state().pick(null);
+    state().pick(b);
+    expect(chosen(state())).toEqual([b, a]);
+    state().pick(b);
+    expect(chosen(state())).toEqual([b]);
+    state().pick(a);
+    expect(chosen(state())).toEqual([a]);
+  });
+
+  it("selects several shapes one by one, moves them in one step and lets go of them again", () => {
+    nextOp("add");
+    const [a, b, c] = [200, 500, 800].map((x) => state().addShape(circle(x))!);
+    state().pick(a);
+    state().pick(c, true);
+    expect(chosen(state())).toEqual([c, a]);
+    const steps = state().past.length;
+    state().setShapes({ [a]: { cx: 210 }, [c]: { cx: 810 } }, "Move shapes");
+    expect(state().past.length).toBe(steps + 1);
+    expect([a, b, c].map((id) => findCircle(state().drawing!, id)!.cx)).toEqual([210, 500, 810]);
+    state().pick(c, true);
+    expect(chosen(state())).toEqual([a]);
+    state().removeShape([a, b]);
+    expect(state().drawing!.custom.map((s) => s.id)).toEqual([c]);
+  });
+
+  it("puts what is left of an overlap on the centre line", () => {
+    nextOp("add");
+    const a = state().addShape(circle(200, 500, 100))!;
+    nextOp("intersect");
+    const b = state().addShape(circle(320, 500, 60))!;
+    state().centre([a, b]);
+    const [left, , right] = box();
+    expect((left + right) / 2).toBeCloseTo(500, 1);
+    expect(findCircle(state().drawing!, b)!.cx - findCircle(state().drawing!, a)!.cx).toBeCloseTo(120, 6);
+  });
+
+  it("grows by a golden step and stays golden", () => {
+    const { unit } = state().drawing!.run.report;
+    nextOp("add");
+    const a = state().addShape(circle(400, 500, unit))!;
+    const b = state().addShape(circle(600, 500, unit * 1.6180339887))!;
+    state().stepSize([a, b], 1);
+    expect([a, b].map((id) => sceneOf(state().drawing!).labels[id])).toEqual(["φ", "φ²"]);
+  });
+
+  it("lets an intersecting shape loose on the whole logo when asked", () => {
+    state().addShape(circle(200));
+    const [a] = leaf(700);
+    state().release(a);
+    expect(state().drawing!.custom.every((c) => c.group === undefined)).toBe(true);
+    expect(box()[0]).toBe(650);
+  });
+});
+
+describe("what was found in use", () => {
+  it("does not hide a new shape because an old one was hidden", () => {
+    const id = state().addShape({ kind: "circle", cx: 200, cy: 200, r: 40 })!;
+    state().toggleHidden(id);
+    state().removeShape(id);
+    expect(state().addShape({ kind: "circle", cx: 200, cy: 200, r: 40 })).toBe(id);
+    expect(state().drawing!.hidden.has(id)).toBe(false);
+  });
+
+  it("undoes the moves of two shapes one at a time", () => {
+    const [a, b] = [200, 800].map((cx) => state().addShape({ kind: "circle", cx, cy: 200, r: 40 })!);
+    state().setShape(a, { cx: 210 }, "Move circle");
+    state().setShape(b, { cx: 810 }, "Move circle");
+    state().undo();
+    expect([a, b].map((id) => findCircle(state().drawing!, id)!.cx)).toEqual([210, 800]);
+  });
+
+  it("records nothing for a drag that ends where it began", () => {
+    const [dot] = circles();
+    const { past } = state();
+    state().beginDrag("Resize circle");
+    state().dragShape(dot.id, { r: dot.r + 10 });
+    state().dragShape(dot.id, { r: dot.r });
+    state().endGesture();
+    expect(state().past).toBe(past);
+    const id = state().addShape({ kind: "circle", cx: 200, cy: 200, r: 40 })!;
+    const steps = state().past.length;
+    state().beginDrag("Move circle");
+    state().dragShape(id, { cx: 300 });
+    state().dragShape(id, { cx: 200 });
+    state().endGesture();
+    expect(state().past).toHaveLength(steps);
+  });
+
+  it("keeps hidden guides and the selection on the same circle when the upload is read again", async () => {
+    const [dot, , ring] = circles();
+    state().toggleHidden(ring.id);
+    state().select(dot.id);
+    state().setTrace({ mirror: "off" });
+    await settled();
+    state().setDetail(0.9);
+    await settled();
+    const { hidden, run } = state().drawing!;
+    expect(hidden.size).toBe(1);
+    expect(run.model.shapes[[...hidden][0]]).toMatchObject({ kind: "circle", r: expect.closeTo(ring.r, 0) });
+    expect(findCircle(state().drawing!, state().selection!)!.r).toBeCloseTo(dot.r, 0);
+  });
+
+  it("does not take numbers that make no sense", () => {
+    const id = state().addShape({ kind: "rect", cx: 500, cy: 500, width: 100, height: 100, radius: 0, angle: 0 })!;
+    state().setShape(id, { width: 1e12 }, "Resize rectangle");
+    const rect = findAdded(state().drawing!, id)!;
+    expect(rect.kind === "rect" && rect.width).toBeLessThanOrEqual(10_000);
+    expect(sceneOf(state().drawing!).guides.length).toBeGreaterThan(0);
+  });
+
+  it("calls a straight edge by its name when it stops", async () => {
+    await load(rasterize(roundedSquare(), 500));
+    const line = Object.values(state().drawing!.run.model.shapes).find((s) => s.kind === "line")!;
+    state().setShape(line.id, { offset: -3000 }, "Move line");
+    expect(state().notice?.text).toMatch(/edge stopped/);
+  });
+
+  it("says why a circle on the centre line of a mirrored logo does not move sideways", async () => {
+    state().setTrace({ mirror: "on" });
+    await settled();
+    const { run } = state().drawing!;
+    const [own] = run.model.pairs.find(([a, b]) => a === b && run.model.shapes[a].kind === "circle")!;
+    const steps = state().past.length;
+    state().setShape(own, { cx: 560 }, "Move circle");
+    expect(state().notice?.text).toMatch(/Mirror/);
+    expect(state().past).toHaveLength(steps);
   });
 });

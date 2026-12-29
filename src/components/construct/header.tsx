@@ -17,11 +17,11 @@ import { TraceError } from "@/lib/construct/types";
 import { exportSvg, saveExport, type ExportKind } from "./export-drawing";
 
 const EXPORTS: { kind: ExportKind; label: string; note: string }[] = [
-  { kind: "logo-svg", label: "Logo SVG", note: "Clean vector, no grid" },
-  { kind: "both-svg", label: "Logo + grid SVG", note: "As shown, 1000 × 1000" },
+  { kind: "logo-svg", label: "Logo SVG", note: "Solid shapes, no grid" },
+  { kind: "both-svg", label: "Logo + grid SVG", note: "The construction sheet, as shown" },
   { kind: "grid-svg", label: "Grid only SVG", note: "Transparent background" },
-  { kind: "both-png", label: "Logo + grid PNG", note: "2×, 2000 × 2000" },
-  { kind: "logo-png", label: "Logo PNG", note: "Transparent background" },
+  { kind: "both-png", label: "Logo + grid PNG", note: "The same, 2000 × 2000 pixels" },
+  { kind: "logo-png", label: "Logo PNG", note: "Solid shapes, transparent background" },
 ];
 
 const MOD = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";

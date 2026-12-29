@@ -64,10 +64,10 @@ export function sceneOf(drawing: Drawing): Scene {
 }
 
 function build(drawing: Drawing): Scene {
-  const { run, custom, hidden, guides: settings } = drawing;
-  const model = combineShapes(run.model, custom);
+  const { run, custom, groups, hidden, guides: settings } = drawing;
+  const model = combineShapes(run.model, custom, { strokes: "outline", groups });
   const lines = run.model.layers.some((layer) => layer.mode === "stroke");
-  const skeleton = lines ? combineShapes(run.model, custom, { strokes: "centre" }) : model;
+  const skeleton = lines ? combineShapes(run.model, custom, { strokes: "centre", groups }) : model;
   const report = skeleton === run.model ? run.report : describeProportions(skeleton, run.options.proportions, run.report.unit || undefined, isAdded);
   const labels = { ...report.labels, ...addedLabels(run, custom) };
   const centre = centreOf(run);

@@ -76,16 +76,21 @@ export const accentOf = (style: PresentationStyle): string => {
   return distinct(theme.accents, [style.background ?? theme.background, style.gridColor]);
 };
 
+/** The logo in its own colours, or in a stand-in where those would vanish. */
+export function inOwnColors(theme: Theme, colors: string[]): Pick<PresentationStyle, "logoColor" | "standIn"> {
+  const readable = colors.every((c) => contrast(c, theme.background) >= READABLE);
+  return { logoColor: readable ? null : theme.ink, standIn: !readable };
+}
+
 /** `colors` are the logo's own colours. A colour the user picked is kept. */
 export function applyTheme(style: PresentationStyle, theme: Theme, colors: string[]): PresentationStyle {
-  const chosen = style.standIn ? null : style.logoColor;
-  const readable = colors.every((c) => contrast(c, theme.background) >= READABLE);
-  const logoColor = chosen ?? (readable ? null : theme.ink);
+  const chosen = style.standIn ? null : style.followsTheme ? theme.ink : style.logoColor;
+  const { logoColor, standIn } = chosen === null ? inOwnColors(theme, colors) : { logoColor: chosen, standIn: false };
   return {
     ...style,
     background: theme.background,
     logoColor,
-    standIn: chosen === null && logoColor !== null,
+    standIn,
     gridColor: distinct(theme.grid, [theme.background, ...(style.look !== "solid" ? [] : logoColor ? [logoColor] : colors)]),
   };
 }

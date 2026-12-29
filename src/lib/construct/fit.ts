@@ -42,7 +42,8 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
       grain: 2 * tolerance,
       bite: 0,
       blunting: 1.6 * tolerance,
-      tip: 7 * tolerance,
+      // Past the middle of the scale the drawing counts for more than the point its corners seem to aim at.
+      tip: 7 * tolerance * Math.min(1, 0.2 + 1.6 * (1 - d)),
       step: clamp(length / 700, 1, 3),
     };
   }

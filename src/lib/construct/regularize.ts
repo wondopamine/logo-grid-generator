@@ -173,7 +173,8 @@ function merge(draft: Draft, keep: string, drop: string, shape: Shape): Draft {
   const named = draft.pairs.map(([a, b]) => [rename.get(a) ?? a, rename.get(b) ?? b] as [string, string]);
   const pairs = named.filter(([a, b], i) => named.findIndex(([c, d]) => (a === c && b === d) || (a === d && b === c)) === i);
   if (strands.some(({ edges, course }) => edges.some((e, i) => edges.length > 1 && (course.closed || i > 0) && edges.at(i - 1)!.shape === e.shape))) return draft;
-  return { ...draft, shapes, strands, pairs };
+  const extra = draft.extra.map((r) => ({ ...r, a: rename.get(r.a) ?? r.a, b: rename.get(r.b) ?? r.b })).filter((r) => r.a !== r.b);
+  return { ...draft, shapes, strands, pairs, extra };
 }
 
 /** Arcs of one circle, or stretches of one line, become a single shape wherever they occur. */
@@ -287,7 +288,21 @@ export function regularize(state: Settled, tidy: Tidiness): Settled {
       { left: ALIGNMENTS },
     );
   }
-  return { ...state, draft: unite(state.draft) };
+  return { ...state, draft: shareCircles(unite(state.draft)) };
+}
+
+/** Separate parts of a layer that ended up on the very same circle share it. */
+function shareCircles(draft: Draft): Draft {
+  const layersOf = new Map([...uses(draft)].map(([id, use]) => [id, new Set(use.stretches.map((s) => s.layer))]));
+  const ids = [...layersOf.keys()];
+  ids.forEach((a, i) => {
+    for (const b of ids.slice(i + 1)) {
+      const { [a]: kept, [b]: other } = draft.shapes;
+      const together = [...layersOf.get(a)!].some((layer) => layersOf.get(b)!.has(layer));
+      if (kept && other && together && coincide(kept, other)) draft = merge(draft, a, b, kept);
+    }
+  });
+  return draft;
 }
 
 /** Neighbours that ended up on the very same circle become one arc of it. */

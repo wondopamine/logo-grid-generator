@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 
-import { findAdded, findCircle, useStudio, type Tool } from "@/lib/construct/store";
+import { chosen, findAdded, findCircle, useStudio, type Tool } from "@/lib/construct/store";
 
 import { moveLostFocus } from "./keyboard";
 
@@ -15,9 +15,14 @@ const ARROWS: Record<string, [number, number]> = {
 
 const TOOLS: Record<string, Tool> = { v: "select", c: "circle", r: "rect" };
 
-function nudge(id: string, [dx, dy]: [number, number], step: number) {
-  const { drawing, setShape } = useStudio.getState();
+function nudge([id, ...others]: string[], [dx, dy]: [number, number], step: number) {
+  const { drawing, setShape, setShapes } = useStudio.getState();
   if (!drawing) return;
+  if (others.length > 0) {
+    const moved = [id, ...others].flatMap((other) => findAdded(drawing, other) ?? []).map((s) => [s.id, { cx: s.cx + dx * step, cy: s.cy + dy * step }]);
+    setShapes(Object.fromEntries(moved), "Move shapes");
+    return;
+  }
   const shape = findAdded(drawing, id) ?? findCircle(drawing, id);
   if (shape) {
     setShape(id, { cx: shape.cx + dx * step, cy: shape.cy + dy * step }, shape.kind === "circle" ? "Move circle" : "Move rectangle");
@@ -30,13 +35,13 @@ function nudge(id: string, [dx, dy]: [number, number], step: number) {
   if (Math.abs(along) > 0.35) setShape(id, { offset: line.offset + Math.sign(along) * step }, "Move line");
 }
 
-/** Deletes a shape and keeps the keyboard at its place in the list. */
-export function deleteShape(id: string) {
+/** Deletes shapes and keeps the keyboard at their place in the list. */
+export function deleteShapes(ids: string[]) {
   const { drawing, removeShape } = useStudio.getState();
   const custom = drawing?.custom ?? [];
-  const at = custom.findIndex((c) => c.id === id);
-  const near = custom[at + 1] ?? custom[at - 1];
-  removeShape(id);
+  const at = custom.findIndex((c) => ids.includes(c.id));
+  const near = custom.slice(at + 1).find((c) => !ids.includes(c.id)) ?? custom[at - 1];
+  removeShape(ids);
   if (at >= 0) moveLostFocus(...(near ? [`#shape-${near.id} button`] : []), '[role="application"]');
 }
 
@@ -46,7 +51,8 @@ const VALUE_KEYS = new Set([...Object.keys(ARROWS), "Home", "End", "PageUp", "Pa
 export function useShortcuts() {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const { drawing, selection, tool, undo, redo, select, setTool, stepRadius, duplicate } = useStudio.getState();
+      const { drawing, selection, also, tool, undo, redo, select, setTool, stepSize, duplicate } = useStudio.getState();
+      const held = chosen({ selection, also });
       const target = event.target as HTMLElement;
       const field = target.closest?.<HTMLElement>('input:not([type="range"], [type="radio"], [type="color"], [type="checkbox"]), textarea, select, [contenteditable]');
       // A number that has been applied is part of the drawing, so undo is about the drawing again.
@@ -57,7 +63,11 @@ export function useShortcuts() {
         const key = event.key.toLowerCase();
         if (key === "z") (event.shiftKey ? redo : undo)();
         else if (key === "y") redo();
-        else if (key === "d" && findAdded(drawing, selection)) duplicate(selection!);
+        else if (key === "d" && findAdded(drawing, selection)) duplicate(held);
+        else if (key === "a" && drawing.custom.length > 0) {
+          setTool("select");
+          select(drawing.custom[0].id, drawing.custom.slice(1).map((c) => c.id));
+        }
         else return;
         event.preventDefault();
         return;
@@ -75,10 +85,10 @@ export function useShortcuts() {
         event.preventDefault();
         return;
       }
-      if (!selection) return;
-      if (ARROWS[event.key]) nudge(selection, ARROWS[event.key], event.shiftKey ? 10 : 1);
-      else if (event.key === "[" || event.key === "]") stepRadius(selection, event.key === "]" ? 1 : -1);
-      else if (event.key === "Delete" || event.key === "Backspace") deleteShape(selection);
+      if (held.length === 0) return;
+      if (ARROWS[event.key]) nudge(held, ARROWS[event.key], event.shiftKey ? 10 : 1);
+      else if (event.key === "[" || event.key === "]") stepSize(held, event.key === "]" ? 1 : -1);
+      else if (event.key === "Delete" || event.key === "Backspace") deleteShapes(held);
       else return;
       event.preventDefault();
     };

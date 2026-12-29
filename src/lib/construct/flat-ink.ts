@@ -6,6 +6,16 @@ export interface InkLayer {
   color: string;
   /** 0..1 share of each pixel that this layer covers. */
   cover: Field;
+  /** Flat artwork only. */
+  specks?: Specks;
+}
+
+/** Patches of ink too small to become a part. */
+export interface Specks {
+  /** Pixels such a patch covers at least. Anything smaller may be noise. */
+  least: number;
+  /** How many lie outside the cover. */
+  beyond: number;
 }
 
 export interface FlatInk {
@@ -50,25 +60,40 @@ export interface FlatBackground {
 
 /** Null when nothing stands out from the background. */
 export function separateFlat(pixels: Pixels, background: FlatBackground): FlatInk | null {
-  const crop = inkBox(pixels, background);
-  if (!crop) return null;
+  const found = findInk(pixels, background);
+  if (!found) return null;
+  const { crop, specks } = found;
   const px = cropPixels(pixels, crop);
   const fills = findFills(px, background);
   if (!fills) return null;
   const mix = explainPixels(px, fills);
-  return { layers: stackLayers(px, fills, mix), crop };
+  return { layers: stackLayers(px, fills, mix).map((layer) => ({ ...layer, specks })), crop };
 }
 
-function inkBox({ width, height, data }: Pixels, { color, noise }: FlatBackground): Box | null {
-  const blobs = components(width, height, (i) => channelGap(data, i * 4, color, 0) > noise * 2, true);
-  const total = blobs.areas.reduce((a, b) => a + b, 0);
-  const speck = Math.max(3, total * 0.0005);
+/** Pixels it takes to make a separate part. Compression hardly ever leaves this many with the contrast of ink. */
+export const LEAST_PART = 9;
+
+/** Every pixel is as it was drawn, without compression. */
+const isExact = ({ noise }: FlatBackground) => noise < 10;
+
+function findInk({ width, height, data }: Pixels, background: FlatBackground): { crop: Box; specks: Specks } | null {
+  const { color, noise } = background;
+  const gap = (i: number) => channelGap(data, i * 4, color, 0);
+  const blobs = components(width, height, (i) => gap(i) > noise * 2, true);
+  const { areas, labels, boxes } = blobs;
+  const peak = new Float32Array(areas.length);
+  for (let i = 0; i < labels.length; i++) if (labels[i]) peak[labels[i]] = Math.max(peak[labels[i]], gap(i));
+  const strongest = peak.reduce((a, b) => Math.max(a, b), 0);
+  const exact = isExact(background);
+  const isClear = (id: number) => peak[id] > (exact ? 40 : Math.max(40, strongest * 0.4));
+  const speck = Math.max(3, areas.reduce((a, b) => a + b, 0) * 0.0005);
+  const kept = areas.map((area, id) => id > 0 && (area >= speck || (area >= LEAST_PART && isClear(id))));
   let x0 = width;
   let y0 = height;
   let x1 = -1;
   let y1 = -1;
-  blobs.boxes.forEach((b, id) => {
-    if (id === 0 || blobs.areas[id] < speck) return;
+  boxes.forEach((b, id) => {
+    if (!kept[id]) return;
     x0 = Math.min(x0, b.x0);
     y0 = Math.min(y0, b.y0);
     x1 = Math.max(x1, b.x1);
@@ -77,7 +102,11 @@ function inkBox({ width, height, data }: Pixels, { color, noise }: FlatBackgroun
   if (x1 < 0) return null;
   x0 = Math.max(0, x0 - 3);
   y0 = Math.max(0, y0 - 3);
-  return { x: x0, y: y0, width: Math.min(width, x1 + 4) - x0, height: Math.min(height, y1 + 4) - y0 };
+  const crop = { x: x0, y: y0, width: Math.min(width, x1 + 4) - x0, height: Math.min(height, y1 + 4) - y0 };
+  const outside = (b: (typeof boxes)[number]) => b.x1 < x0 || b.y1 < y0 || b.x0 >= x0 + crop.width || b.y0 >= y0 + crop.height;
+  const least = exact ? 3 : LEAST_PART;
+  const beyond = areas.filter((area, id) => id > 0 && !kept[id] && area >= least && isClear(id) && outside(boxes[id])).length;
+  return { crop, specks: { least, beyond } };
 }
 
 function cropPixels(src: Pixels, crop: Box): Pixels {
@@ -98,12 +127,34 @@ interface Fills {
 
 const EDGE = 255;
 
+/** Calm pixels that hang together. */
+interface Region {
+  area: number;
+  color: Color;
+  /** How much the colour varies. */
+  spread: number;
+  /** Pixels that look like the background. */
+  likeBack: number;
+  /** One of the pixels. */
+  start: number;
+}
+
+/** Regions of one colour, by number. All gradients form one group. */
+interface Group {
+  color: Color;
+  area: number;
+  gradient: boolean;
+  members: number[];
+}
+
 /**
  * Regions grow across small steps in colour only, so a gradient is one region
  * and two flat colours are two. They grow through calm pixels only: along a
  * nearly level antialiased edge the shade creeps from one colour to the other.
  */
-function findFills({ width, height, data }: Pixels, { color: back, noise }: FlatBackground): Fills | null {
+function findFills(pixels: Pixels, background: FlatBackground): Fills | null {
+  const { width, height, data } = pixels;
+  const { color: back, noise } = background;
   const n = width * height;
   const step = Math.max(6, noise);
   const calm = new Uint8Array(n);
@@ -121,7 +172,7 @@ function findFills({ width, height, data }: Pixels, { color: back, noise }: Flat
   }
   const region = new Int32Array(n);
   const queue = new Int32Array(n);
-  const regions: { area: number; color: Color; spread: number; likeBack: number }[] = [];
+  const regions: Region[] = [];
   for (let start = 0; start < n; start++) {
     if (region[start] || !calm[start]) continue;
     const id = regions.length + 1;
@@ -149,7 +200,7 @@ function findFills({ width, height, data }: Pixels, { color: back, noise }: Flat
     }
     const color = sum.map((v) => v / tail) as Color;
     const variance = squares / tail - color.reduce((a, v) => a + v * v, 0);
-    regions.push({ area: tail, color, spread: Math.sqrt(Math.max(0, variance)), likeBack });
+    regions.push({ area: tail, color, spread: Math.sqrt(Math.max(0, variance)), likeBack, start });
   }
 
   const isBack = regions.map((r) => channelGap(r.color, 0, back, 0) <= noise || r.likeBack > r.area / 2);
@@ -157,31 +208,16 @@ function findFills({ width, height, data }: Pixels, { color: back, noise }: Flat
   const solid = regions.map((r, i) => !isBack[i] && r.area >= Math.max(4, inkArea * 0.0015));
   if (!solid.includes(true)) return hairlines(data, region, isBack, back);
 
-  const groups: { color: Color; area: number; gradient: boolean; members: number[] }[] = [];
-  regions
-    .map((r, i) => i)
-    .filter((i) => solid[i])
-    .sort((a, b) => regions[b].area - regions[a].area)
-    .forEach((i) => {
-      const r = regions[i];
-      const gradient = r.spread > 16;
-      const home = groups.find((g) => (gradient && g.gradient) || (!gradient && !g.gradient && distance2(g.color, 0, r.color, 0) < SAME_COLOR ** 2));
-      if (!home) {
-        groups.push({ color: [...r.color], area: r.area, gradient, members: [i] });
-        return;
-      }
-      const total = home.area + r.area;
-      home.color = home.color.map((v, c) => (v * home.area + r.color[c] * r.area) / total) as Color;
-      home.area = total;
-      home.members.push(i);
-    });
+  const groups = groupFills(regions, regions.map((r, i) => i).filter((i) => solid[i]));
   let kept = groups.filter((g) => g.area >= inkArea * 0.004);
   if (kept.length > MAX_FILLS) {
     const area = kept.reduce((a, g) => a + g.area, 0);
     const color = [0, 1, 2, 3].map((c) => kept.reduce((a, g) => a + g.color[c] * g.area, 0) / area) as Color;
     kept = [{ color, area, gradient: true, members: groups.flatMap((g) => g.members) }];
   }
-  kept = kept.sort((a, b) => b.area - a.area).slice(0, MAX_LAYERS);
+  kept.sort((a, b) => b.area - a.area);
+  if (isExact(background)) kept.push(...smallFills(pixels, background, { region, regions, isBack, kept }));
+  kept = kept.slice(0, MAX_LAYERS);
 
   const number = new Uint8Array(regions.length).fill(EDGE);
   isBack.forEach((b, i) => b && (number[i] = 0));
@@ -189,6 +225,58 @@ function findFills({ width, height, data }: Pixels, { color: back, noise }: Flat
   const fill = new Uint8Array(n);
   for (let i = 0; i < n; i++) fill[i] = region[i] ? number[region[i] - 1] : EDGE;
   return { fill, colors: [back, ...kept.map((g) => g.color)] };
+}
+
+/** Puts regions of one colour together, whatever lies in between. */
+function groupFills(regions: Region[], members: number[]): Group[] {
+  const groups: Group[] = [];
+  for (const i of members.sort((a, b) => regions[b].area - regions[a].area)) {
+    const r = regions[i];
+    const gradient = r.spread > 16;
+    const home = groups.find((g) => (gradient && g.gradient) || (!gradient && !g.gradient && distance2(g.color, 0, r.color, 0) < SAME_COLOR ** 2));
+    if (!home) {
+      groups.push({ color: [...r.color], area: r.area, gradient, members: [i] });
+      continue;
+    }
+    const total = home.area + r.area;
+    home.color = home.color.map((v, c) => (v * home.area + r.color[c] * r.area) / total) as Color;
+    home.area = total;
+    home.members.push(i);
+  }
+  return groups;
+}
+
+/**
+ * Small parts with a colour of their own, such as one red dot. The flat steps of a soft or
+ * enlarged edge look much like them, but have a shade in between the colours on either side.
+ */
+function smallFills(
+  { width, height, data }: Pixels,
+  { color: back, noise }: FlatBackground,
+  { region, regions, isBack, kept }: { region: Int32Array; regions: Region[]; isBack: boolean[]; kept: Group[] },
+): Group[] {
+  const known = new Set(kept.flatMap((g) => g.members));
+  const colors = [back, ...kept.map((g) => g.color)];
+  const isNew = (c: Color) => kept.every((g) => g.gradient || distance2(g.color, 0, c, 0) >= SAME_COLOR ** 2);
+  const small = regions.map((r, i) => i).filter((i) => !isBack[i] && !known.has(i) && regions[i].area >= 4 && isNew(regions[i].color));
+  if (small.length === 0) return [];
+  const { labels, areas } = components(width, height, (i) => channelGap(data, i * 4, back, 0) > noise * 2, true);
+  const joined = new Uint8Array(areas.length);
+  for (let i = 0; i < region.length; i++) if (region[i] && known.has(region[i] - 1)) joined[labels[i]] = 1;
+  const isShade = (c: Color) =>
+    kept.some((g) => g.gradient) || colors.some((a, f) => colors.slice(f + 1).some((b) => distanceToMix(c, a, b) < SAME_COLOR));
+  const alone = (i: number) => !joined[labels[regions[i].start]];
+  const shades = small.filter((i) => isShade(regions[i].color));
+  // A part that stands alone and is mostly of one shade was meant to have it, unless all edges come in such steps.
+  const meant = shades.every(alone) ? shades.filter((i) => regions[i].area > areas[labels[regions[i].start]] * 0.3) : [];
+  return groupFills(regions, small.filter((i) => !shades.includes(i) || meant.includes(i)));
+}
+
+/** How far a colour is from every mix of two others. */
+function distanceToMix(c: Color, a: Color, b: Color): number {
+  const span = distance2(a, 0, b, 0) || 1;
+  const t = Math.min(1, Math.max(0, c.reduce((sum, v, k) => sum + (v - a[k]) * (b[k] - a[k]), 0) / span));
+  return Math.sqrt(distance2(c, 0, a.map((v, k) => v + t * (b[k] - v)), 0));
 }
 
 /** Lines too thin to have an inside: take the shade furthest from the background as the ink. */

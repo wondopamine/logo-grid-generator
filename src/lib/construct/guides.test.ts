@@ -43,7 +43,7 @@ const guides = (model: LogoModel, settings: Partial<GuideSettings>, rest: Partia
     custom: [],
     hidden: new Set(),
     proportions: { system: "none", strength: 1, halfSteps: false, divisions: 24 },
-    report: { unit: 0, labels: {}, onScale: 0, total: 0 },
+    report: { unit: 0, labels: {}, placed: {}, onScale: 0, centred: 0, total: 0 },
     ...rest,
   });
 
@@ -308,7 +308,7 @@ describe("golden ratio", () => {
   describe("rings on a golden scale", () => {
     const golden = { system: "golden" as const, strength: 1, halfSteps: false, divisions: 24 };
     const rings = (unit: number, proportions: GuideInput["proportions"] = golden) =>
-      circles(guides(ringWithDot(), { phiCircles: true }, { proportions, report: { unit, labels: {}, onScale: 0, total: 3 } })).map((c) => c.r);
+      circles(guides(ringWithDot(), { phiCircles: true }, { proportions, report: { unit, labels: {}, placed: {}, onScale: 0, centred: 0, total: 3 } })).map((c) => c.r);
     const half = modelBounds(ringWithDot()).width / 2;
 
     it("are steps of that scale, from the largest that fits in the logo down", () => {
@@ -384,7 +384,7 @@ describe("labels", () => {
   });
 
   it("reads the proportion report, else the radius", () => {
-    const report = { unit: 100, labels: { outer: "φ³" }, onScale: 1, total: 3 };
+    const report = { unit: 100, labels: { outer: "φ³" }, placed: {}, onScale: 1, centred: 1, total: 3 };
     const labels = texts(guides(ringWithDot(), { circles: true, labels: true }, { report }));
     expect(labels.map((t) => t.text)).toEqual(["φ³", "R 185", "R 115"]);
   });

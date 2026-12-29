@@ -407,6 +407,24 @@ describe("fitTrace on hand drawings", () => {
     expect(Math.max(...widths)).toBeLessThan(12);
   });
 
+  it("completes a tip the pen has blunted, but not when asked to follow it exactly", () => {
+    const r = 602.5;
+    const { points } = evenly(fromCircles([[500, 420 + r, r, 1], [500, 580 - r, r, 1]], [{ x: 800, y: 500 }, { x: 200, y: 500 }]));
+    const blunted = evenly({
+      closed: true,
+      points: points.map((_, i) => {
+        const near = Array.from({ length: 25 }, (_, k) => points.at((i + k - 12) % points.length)!);
+        return { x: near.reduce((sum, p) => sum + p.x, 0) / 25, y: near.reduce((sum, p) => sum + p.y, 0) / 25 };
+      }),
+    });
+    const past = (detail: number) => {
+      const { model } = fit([blunted], { rough: true, detail });
+      return Math.max(...sampleLoop(model, model.layers[0].loops[0], 0.5).map((p) => Math.min(...blunted.points.map((q) => dist(p, q)))));
+    };
+    expect(past(0.5)).toBeGreaterThan(7);
+    expect(past(1)).toBeLessThan(5);
+  });
+
   it("uses more shapes as the detail goes up and never strays past the tolerance", () => {
     const blob = parametric((t) => {
       const r = 240 + 45 * Math.sin(3 * t + 1) + 22 * Math.sin(5 * t) + 9 * Math.sin(11 * t + 2);
@@ -505,6 +523,37 @@ describe("fitted models downstream", () => {
         });
       }
     }
+  });
+
+  describe("on one circle", () => {
+    /** A disc with a bite taken out by a smaller one, and what of the smaller one sticks out. A hand drew the rim of the second `slip` units further in. */
+    const parts = (slip: number): Path[] => {
+      const crossings = [{ x: 600, y: 215 }, { x: 780, y: 395 }];
+      return [
+        fromCircles([[500, 500, 300, 1], [690, 290, 118, -1]], crossings),
+        fromCircles([[500, 500, 300 - slip, -1], [690, 290, 118, 1]], crossings),
+      ].map((p) => evenly(p));
+    };
+    it("share it as one shape, wherever they are", () => {
+      for (const slip of [0, 6, 9, -9]) {
+        const { model } = fit(parts(slip), { rough: true });
+        const [{ id, r }, next] = circles(model);
+        expect(r / 300).toBeCloseTo(1, 1);
+        expect(next.r).toBeLessThan(150);
+        expect(model.layers[0].loops.map((loop) => loop.segments.some((s) => s.shape === id))).toEqual([true, true]);
+      }
+    });
+
+    it("share it on both sides of a mirror axis", () => {
+      for (const slip of [0, 12, 16]) {
+        const left = parts(slip).map((path) => ({ ...path, points: path.points.map((p) => ({ x: 0.5 * p.x, y: 0.5 * p.y + 250 })) }));
+        const right = left.map((path) => ({ ...path, points: path.points.map((p) => ({ x: 1000 - p.x, y: p.y })).reverse() }));
+        const { model } = fit([...left, ...right], { rough: true, mirrorX: 500 });
+        const large = circles(model).filter((c) => c.r > 100);
+        expect(large).toHaveLength(2);
+        expect(model.pairs.filter((pair) => large.every(({ id }) => pair.includes(id)))).toHaveLength(1);
+      }
+    });
   });
 
   it("does not modify the trace", () => {

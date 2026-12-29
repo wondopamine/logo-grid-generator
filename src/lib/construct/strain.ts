@@ -27,12 +27,12 @@ export interface Strain {
 }
 
 /** Beyond this a stroke or gap is simply "wide", in artboard units. */
-const ROOM = 100;
+export const ROOM = 100;
 /** Detail finer than this is judged as if it were this wide. */
 const FINE = 8;
 const PROBES = 500;
 /** Outline length that a corner or an open end stands for. */
-const CORNER_LENGTH = 12;
+export const CORNER_LENGTH = 12;
 
 /** Which way is out of the logo at `p`, given that the filled side is on the same side of travel everywhere. */
 function normalAt(shape: Shape, dir: 1 | -1, p: Pt): Pt {
@@ -109,7 +109,7 @@ function distanceToSegment(model: LogoModel, loop: Loop, i: number, p: Pt): numb
 }
 
 /** Distance from a probe to where the outline runs now. */
-function shiftOf(probe: Probe, model: LogoModel): number {
+export function shiftOf(probe: Probe, model: LogoModel): number {
   const loop = model.layers[probe.layer].loops[probe.loop];
   if (probe.kind === "corner") return dist(probe.at, loop.joints[probe.index]);
   if (probe.kind !== "edge") return dist(probe.at, loop[probe.kind] ?? probe.at);

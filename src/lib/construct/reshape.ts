@@ -179,6 +179,9 @@ function foldTest(origin: LogoModel): (model: LogoModel) => boolean {
 /* Dragging                                                            */
 /* ------------------------------------------------------------------ */
 
+/** A drag that rests on a step asks for the same size again with every move of the pointer. */
+let last: { origin: LogoModel; id: string; goal: string; result: Reshaped } | null = null;
+
 /**
  * Move `id` towards `patch`. `origin` is the model when the drag began and
  * `shown` the one on screen. Solving from the origin keeps a drag reversible:
@@ -190,13 +193,24 @@ function foldTest(origin: LogoModel): (model: LogoModel) => boolean {
  * further crossings are refused.
  */
 export function reshape(origin: LogoModel, shown: LogoModel, id: string, patch: ShapePatch): Reshaped {
+  // To a single value there is only one way, whatever is on screen.
+  const single = Object.keys(patch).length === 1;
+  const goal = Object.entries(patch).flat().join(" ");
+  if (single && last?.origin === origin && last.id === id && last.goal === goal) return last.result;
+  const result = pull(origin, shown, id, patch, single);
+  // A goal that is no number leaves what is on screen, and that is another model every time.
+  if (single && result.model !== shown) last = { origin, id, goal, result };
+  return result;
+}
+
+function pull(origin: LogoModel, shown: LogoModel, id: string, patch: ShapePatch, single: boolean): Reshaped {
   const folded = foldTest(origin);
   const holds = (before: LogoModel, after: LogoModel) => !flipped(before, after) && !folded(after);
   const direct = followEdit(origin, id, patch, holds);
   if (direct.left === 0) return { model: direct.model, ok: true };
   if (!Number.isFinite(direct.left)) return { model: shown, ok: false };
-  // To a single value there is only the one way. And going round is not worth it to gain a hair.
-  if (direct.left > NEAR && shown !== origin && Object.keys(patch).length > 1) {
+  // Going round is not worth it to gain a hair.
+  if (direct.left > NEAR && shown !== origin && !single) {
     const onwards = followEdit(shown, id, patch, holds);
     if (onwards.left === 0) return { model: onwards.model, ok: true };
   }

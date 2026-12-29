@@ -23,21 +23,51 @@ function arcPath(c: CircleShape, dir: 1 | -1, a0: number, span: number, parts: n
   return d;
 }
 
-/** SVG path data for one loop. Only M, L, A and Z are used, so arcs stay true arcs. */
-export function loopPath(model: LogoModel, loop: Loop): string {
+function segmentLength({ shapes }: LogoModel, loop: Loop, index: number): number {
+  const { shape: id, dir } = loop.segments[index];
+  const shape = shapes[id];
+  const ends = segmentEnds(loop, index);
+  if (shape.kind === "line") return ends ? dist(ends.from, ends.to) : 0;
+  return shape.r * (ends ? arcSpan(shape, dir, ends.from, ends.to) : TAU);
+}
+
+/**
+ * Whether an arc has to be drawn as a path of its own. Where a curve is tighter
+ * than the pen, the inner edge of the stroke comes out on the far side, running
+ * backwards, and renderers leave a hole there. Long lines on both sides of the
+ * bend cover it. So do round ends, which only an open path has.
+ */
+function standsAlone(model: LogoModel, loop: Loop, index: number, pen: number): boolean {
+  const n = loop.segments.length;
+  const isTight = (i: number) => {
+    const shape = model.shapes[loop.segments[i].shape];
+    return shape.kind === "circle" && shape.r < pen;
+  };
+  if (!isTight(index)) return false;
+  const beside = [index - 1, index + 1].map((i) => (loop.closed ? (i + n) % n : i)).filter((i) => i >= 0 && i < n);
+  return beside.some((i) => isTight(i) || segmentLength(model, loop, i) < 2 * pen);
+}
+
+/**
+ * SVG path data for one loop. Only M, L, A and Z are used, so arcs stay true arcs.
+ * `pen` is half the width of the line it will be drawn with, 0 for a filled area.
+ */
+export function loopPath(model: LogoModel, loop: Loop, pen = 0): string {
   const { shapes } = model;
+  const alone = loop.segments.map((_, i) => standsAlone(model, loop, i, pen));
+  const close = loop.closed && !alone.includes(true) ? "Z" : "";
   if (loop.closed && loop.segments.length === 1) {
     const [{ shape, dir }] = loop.segments;
     const c = shapes[shape] as CircleShape;
     // Quarter turns, so that the points a designer finds on the circle are its extremes.
-    return `M${xy(at(c, 0))}${arcPath(c, dir, 0, TAU, 4, at(c, 0))}Z`;
+    return `M${xy(at(c, 0))}${arcPath(c, dir, 0, TAU, 4, at(c, 0))}${close}`;
   }
 
   let d = "";
   loop.segments.forEach((segment, i) => {
     const ends = segmentEnds(loop, i);
     if (!ends) return;
-    if (!d) d = `M${xy(ends.from)}`;
+    if (!d || alone[i] || alone[i - 1]) d += `M${xy(ends.from)}`;
     const shape = shapes[segment.shape];
     if (shape.kind === "line") {
       d += `L${xy(ends.to)}`;
@@ -47,11 +77,11 @@ export function loopPath(model: LogoModel, loop: Loop): string {
     const a0 = Math.atan2(ends.from.y - shape.cy, ends.from.x - shape.cx);
     d += arcPath(shape, segment.dir, a0, span, Math.max(1, Math.ceil(span / LONGEST_ARC)), ends.to);
   });
-  return loop.closed ? `${d}Z` : d;
+  return d + close;
 }
 
 export function layerPath(model: LogoModel, layer: ModelLayer): string {
-  return layer.loops.map((loop) => loopPath(model, loop)).join("");
+  return layer.loops.map((loop) => loopPath(model, loop, layer.mode === "stroke" ? layer.strokeWidth / 2 : 0)).join("");
 }
 
 /** Points along one segment, roughly `step` apart, including its start but not its end. */
@@ -85,12 +115,7 @@ export function shapeLengths(model: LogoModel): Record<string, number> {
   for (const layer of model.layers) {
     for (const loop of layer.loops) {
       loop.segments.forEach((segment, i) => {
-        const shape = model.shapes[segment.shape];
-        const ends = segmentEnds(loop, i);
-        let length = 0;
-        if (shape.kind === "line") length = ends ? dist(ends.from, ends.to) : 0;
-        else length = shape.r * (ends ? arcSpan(shape, segment.dir, ends.from, ends.to) : TAU);
-        lengths[shape.id] = (lengths[shape.id] ?? 0) + length;
+        lengths[segment.shape] = (lengths[segment.shape] ?? 0) + segmentLength(model, loop, i);
       });
     }
   }

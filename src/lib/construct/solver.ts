@@ -175,6 +175,8 @@ function followJoints(model: LogoModel, shapes: Record<string, Shape>): { model:
         const before = intersect(oldA, oldB);
         const after = intersect(newA, newB);
         if (after.length > 0) {
+          // Two crossings that ran into one no longer tell which of them this corner was.
+          if (after.length < before.length) ok = false;
           let place = 0;
           before.forEach((p, k) => {
             if (dist(p, joint) < dist(before[place], joint)) place = k;
@@ -457,12 +459,12 @@ function rings(relations: Relation[], start: Iterable<string>): string[][] {
   return out;
 }
 
-/** The edited shape's exact goal, and what the patch leaves open on it. */
+/** The edited shape's goal, and which of its values the patch leaves open. */
 function readPatch(shape: Shape, patch: ShapePatch): { goal: Shape; open: Freedom } | null {
   if (shape.kind === "circle") {
     const { cx, cy, r } = patch as { cx?: number; cy?: number; r?: number };
     const goal: Shape = { ...shape, cx: cx ?? shape.cx, cy: cy ?? shape.cy, r: r ?? shape.r };
-    // Resizing alone lets the circle slide, like a corner radius sliding into its corner.
+    // Resizing alone says nothing about the centre, so that may give way.
     const slide = cx === undefined && cy === undefined && r !== undefined;
     return [cx, cy, r].every((v) => v === undefined) ? null : { goal, open: [slide, slide, false] };
   }
@@ -483,16 +485,32 @@ export interface Course {
 interface Level {
   reach: number;
   radii: number;
+  /** Lines may shift, but keep their direction. */
+  steady?: boolean;
 }
 
-/** Every level frees what the one before it does and a little more. Radii give way last. */
-function levelsOf(rings: number, slides: boolean): Level[] {
-  const levels: Level[] = slides || rings === 0 ? [{ reach: 0, radii: 0 }] : [];
-  if (rings === 0) return levels;
-  for (const reach of [1, 2, 3, 5]) if (reach === 1 || reach <= rings) levels.push({ reach, radii: 0 });
-  const { reach } = levels[levels.length - 1];
-  for (const radii of [1, 2, 4]) if (radii === 1 || radii <= rings) levels.push({ reach, radii });
-  return levels;
+/** Levels to try in turn. Every one frees what the one before it does and a little more. */
+interface Plan {
+  levels: Level[];
+  /** Whether the edited shape itself gives way, in the values its patch leaves open. */
+  slides: boolean;
+}
+
+/**
+ * A resized circle keeps its centre while the shapes next to it can make room, so
+ * that its edge goes where it is pulled. Failing that it slides, like a corner
+ * radius into its corner. Radii give way last.
+ */
+function plansOf(rings: number, open: boolean): Plan[] {
+  const levels: Level[] = open || rings === 0 ? [{ reach: 0, radii: 0 }] : [];
+  if (rings > 0) {
+    for (const reach of [1, 2, 3, 5]) if (reach === 1 || reach <= rings) levels.push({ reach, radii: 0 });
+    const { reach } = levels[levels.length - 1];
+    for (const radii of [1, 2, 4]) if (radii === 1 || radii <= rings) levels.push({ reach, radii });
+  }
+  if (!open) return [{ levels, slides: false }];
+  const still: Level[] = rings === 0 ? [{ reach: 0, radii: 0 }] : [{ reach: 1, radii: 0, steady: true }, { reach: 2, radii: 0, steady: true }, { reach: 2, radii: 0 }];
+  return [{ levels: still, slides: false }, { levels, slides: true }];
 }
 
 /**
@@ -501,10 +519,10 @@ function levelsOf(rings: number, slides: boolean): Level[] {
  *
  * The change is kept as local as geometry allows. First only the next shapes
  * along the outline adapt, with their radii held; then shapes further away;
- * radii give way last. Values the patch leaves out stay as they are, except
- * that a patch with only a radius lets the circle's centre slide along with its
- * tangent neighbours, and one with only an angle turns a line about the middle
- * of its visible stretch.
+ * radii give way last. Values the patch leaves out stay as they are. Only when
+ * the outline cannot follow otherwise does a circle that is resized slide along
+ * with its tangent neighbours. A patch with only an angle turns a line about the
+ * middle of its visible stretch.
  *
  * Goals next to each other must get outlines next to each other, or the drawing
  * jumps about while it is dragged. So the way to the goal is walked in strides
@@ -535,7 +553,7 @@ export function followEdit(model: LogoModel, id: string, patch: ShapePatch, hold
   const edited = new Set([id, ...twins]);
   const relations = jointRelations(origin);
   const around = rings(relations, edited);
-  const levels = levelsOf(around.length, read.open.some(Boolean));
+  const plans = plansOf(around.length, read.open.some(Boolean));
   /** Smooth joints between a shape and the nearest one that adapts first. -1 for the edited shapes. */
   const distance = new Map<string, number>();
   edited.forEach((other) => distance.set(other, -1));
@@ -548,7 +566,7 @@ export function followEdit(model: LogoModel, id: string, patch: ShapePatch, hold
   let solves = 0;
 
   /** One stride, to `to` units from the start, with the shapes of level `k` free. Those it frees first resist `grip` times as much as usual. */
-  const attempt = (to: number, k: number, grip: number, start: Record<string, Shape> = {}): (Stage & { moved: number }) | null => {
+  const attempt = (to: number, { levels, slides }: Plan, k: number, grip: number, start: Record<string, Shape> = {}): (Stage & { moved: number }) | null => {
     solves++;
     const now = current.model;
     const level = levels[k];
@@ -557,9 +575,9 @@ export function followEdit(model: LogoModel, id: string, patch: ShapePatch, hold
     const set = { ...start };
     for (const [other, d] of distance) {
       if (d < 0) {
-        free[other] = read.open;
+        free[other] = slides ? read.open : [false, false, false];
         set[other] = step(origin.shapes[other], goals[other], start[other] ?? now.shapes[other], read.open, to / length);
-      } else if (d < level.reach) free[other] = [true, true, d < level.radii];
+      } else if (d < level.reach) free[other] = [!level.steady || origin.shapes[other].kind === "circle", true, d < level.radii];
     }
     const loosened = (d: number, before: number) => (d >= before ? grip : 1);
     const next = advance(
@@ -581,19 +599,22 @@ export function followEdit(model: LogoModel, id: string, patch: ShapePatch, hold
 
   /** The most local way to make a stride at an easy pace, or else the calmest there is. */
   const settle = (to: number) => {
-    let best: { stage: NonNullable<ReturnType<typeof attempt>>; k: number; grip: number } | null = null;
-    let least = HASTY;
-    let grip = 1;
-    for (let k = 0; k < levels.length && least > EASY; k++) {
-      const stage = attempt(to, k, grip);
-      const pace = stage ? stage.moved / (to - done) : Infinity;
-      if (stage && pace <= least) {
-        best = { stage, k, grip };
-        least = pace;
+    for (const plan of plans) {
+      let best: { stage: NonNullable<ReturnType<typeof attempt>>; plan: Plan; k: number; grip: number } | null = null;
+      let least = HASTY;
+      let grip = 1;
+      for (let k = 0; k < plan.levels.length && least > EASY; k++) {
+        const stage = attempt(to, plan, k, grip);
+        const pace = stage ? stage.moved / (to - done) : Infinity;
+        if (stage && pace <= least) {
+          best = { stage, plan, k, grip };
+          least = pace;
+        }
+        grip = pace < HASTY ? (HASTY - EASY) / (pace - EASY) : 1;
       }
-      grip = pace < HASTY ? (HASTY - EASY) / (pace - EASY) : 1;
+      if (best) return best;
     }
-    return best;
+    return null;
   };
 
   while (length - done > 1e-6 && solves < PATIENCE) {
@@ -603,7 +624,7 @@ export function followEdit(model: LogoModel, id: string, patch: ShapePatch, hold
     let next = whole?.stage ?? null;
     if (whole && to > length) {
       // Near a tight spot the solution is easier to find from the far side.
-      next = attempt(length, whole.k, whole.grip, changes(current.model.shapes, whole.stage.model.shapes));
+      next = attempt(length, whole.plan, whole.k, whole.grip, changes(current.model.shapes, whole.stage.model.shapes));
       if (next && next.moved > whole.stage.moved + 0.01) next = null;
     }
     if (next) {
