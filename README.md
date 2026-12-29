@@ -1,36 +1,46 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Logo Grid Generator
 
-## Getting Started
+Design a logo on real construction geometry. Upload a finished logo or a photo of a sketch, or start from a blank grid.
 
-First, run the development server:
+The outline is not a picture with circles drawn over it. It is made of the circles and straight lines you see, so moving a circle moves the logo, and the exported SVG contains those exact arcs.
+
+## What it does
+
+- **Reads an upload.** Solid logos, drawn outlines and single-line drawings are traced and rebuilt from as few circles and lines as follow the shape. The panel says how far the result is from the upload.
+- **Puts it on a scale.** Radii go to steps of the golden ratio, or radii and centres go to a square grid. Circles that cannot follow without breaking the shape are left alone and reported as off scale.
+- **Lets you reshape it.** Drag a circle by its edge or its centre and the outline follows.
+- **Lets you draw.** Add circles and rectangles, cut them out, or keep only what they cover. Shapes stop where they touch, share a centre, line up, or reach a golden size, and the pointer names the relation while it holds.
+- **Exports** the logo, the grid, or both, as SVG or PNG.
+
+Everything runs in the browser. Uploads are not sent anywhere.
+
+## Shortcuts
+
+| Key | Action |
+| --- | --- |
+| V, C, R | Select, draw a circle, draw a rectangle |
+| Alt while dragging | The opposite of the Snap switch |
+| Shift while dragging | Keep the direction or proportion, turn in steps of 15° |
+| Esc | Cancel the drag |
+| Arrows, Shift + arrows | Move by 1 or 10 |
+| [ and ] | Previous or next radius on the scale |
+| Ctrl/⌘ + D | Duplicate |
+| Ctrl/⌘ + Z, Ctrl/⌘ + Shift + Z | Undo, redo |
+| Space + drag, scroll | Pan, zoom |
+
+## Development
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+npm run dev    # http://localhost:3000
+npm test
+npm run lint
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+| Path | Contents |
+| --- | --- |
+| `src/lib/construct/` | The engine and the editor state, with their tests. Nothing in it draws to the page. |
+| `src/components/construct/` | The editor. |
+| `src/app/dxd/` | DXD Mark Lab, a separate experiment at `/dxd`. |
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+The engine works in stages, each of which can be run by itself: `trace.ts` turns pixels into paths, `fit.ts` turns paths into circles and lines, `proportions.ts` puts those on a scale, `combine.ts` applies the shapes that were drawn on top, and `guides.ts` and `export-svg.ts` draw the result. Everything lives on a 1000 × 1000 artboard. `types.ts` explains the model.
