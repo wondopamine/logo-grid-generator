@@ -1,7 +1,7 @@
 /** How far a drawing is from the upload it was made from, measured along the whole outline. */
 import { dist } from "./geometry";
 import { sampleLoop } from "./path";
-import { ARTWORK_SIZE, type LogoModel, type Pt, type TraceResult } from "./types";
+import { ARTWORK_SIZE, type LogoModel, type ModelLayer, type Pt, type TraceResult } from "./types";
 
 interface Track {
   points: Pt[];
@@ -137,19 +137,40 @@ function thin(spots: Spot[]): Spot[] {
   return kept;
 }
 
-const sources = new WeakMap<TraceResult, { id: string; strokeWidth: number; probes: Spot[]; cells: Cells }[]>();
+/** One colour of the outline that is measured against. */
+interface Source {
+  id: string;
+  strokeWidth: number;
+  probes: Spot[];
+  cells: Cells;
+}
+
+const sources = new WeakMap<TraceResult | LogoModel, Source[]>();
+
+function sourceOf<K extends TraceResult | LogoModel>(key: K, read: (key: K) => Source[]): Source[] {
+  const source = sources.get(key) ?? read(key);
+  sources.set(key, source);
+  return source;
+}
 
 /** The upload as it was read, before anything was mirrored. */
-function sourceOf(trace: TraceResult) {
-  const known = sources.get(trace);
-  if (known) return known;
-  const source = (trace.source ?? trace.layers).map(({ id, paths, mode, strokeWidth }) => {
+const readTrace = (trace: TraceResult): Source[] =>
+  (trace.source ?? trace.layers).map(({ id, paths, mode, strokeWidth }) => {
     const spots = spotsOf(paths, mode === "fill");
     return { id, strokeWidth, probes: thin(spots), cells: cellsOf(spots) };
   });
-  sources.set(trace, source);
-  return source;
-}
+
+const tracksOf = (model: LogoModel, layer: ModelLayer): Track[] => layer.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed }));
+
+/** An edge between ink and ink, or paper and paper, cannot be seen and so does not stand for anything. */
+const visible = (spots: Spot[], filled: boolean) => (filled ? spots.filter((spot) => spot.inward) : spots);
+
+const readModel = (model: LogoModel): Source[] =>
+  model.layers.map((layer) => {
+    const filled = layer.mode === "fill";
+    const spots = visible(spotsOf(tracksOf(model, layer), filled), filled);
+    return { id: layer.id, strokeWidth: layer.strokeWidth, probes: spots, cells: cellsOf(spots) };
+  });
 
 /**
  * The farthest any point of either outline is from the other one, in artboard units.
@@ -157,20 +178,21 @@ function sourceOf(trace: TraceResult) {
  * that is missing, filled in or has no width left is as far off as the nearest one like it.
  * Never less than half a pixel of the upload, because nothing finer can be known.
  */
-export function drift(trace: TraceResult, model: LogoModel): number {
-  const source = sourceOf(trace);
-  let worst = (trace.pixelSize ?? 0) / 2;
+export const drift = (trace: TraceResult, model: LogoModel): number => apart(sourceOf(trace, readTrace), model, (trace.pixelSize ?? 0) / 2);
+
+/** How far an outline moved from what it was, measured in the same way. 0 when nothing did. */
+export const shift = (before: LogoModel, after: LogoModel): number => (before === after ? 0 : apart(sourceOf(before, readModel), after, 0));
+
+function apart(source: Source[], model: LogoModel, worst: number): number {
   for (const id of new Set([...source, ...model.layers].map((layer) => layer.id))) {
     const { probes, cells, strokeWidth } = source.find((l) => l.id === id) ?? { probes: [], cells: new Map(), strokeWidth: 0 };
     const layer = model.layers.find((l) => l.id === id);
-    const tracks = layer?.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed })) ?? [];
     const filled = layer?.mode === "fill";
-    const spots = spotsOf(tracks, filled);
+    const spots = layer ? spotsOf(tracksOf(model, layer), filled) : [];
     // Lines are compared along their middle, so their edges are off by this much more.
     const wider = layer && !filled ? Math.abs(layer.strokeWidth - strokeWidth) / 2 : 0;
     worst = farthest(spots, cells, Math.max(0, worst - wider));
-    // An edge between ink and ink, or paper and paper, cannot be seen and so does not stand for anything in the upload.
-    worst = wider + farthest(probes, cellsOf(filled ? spots.filter((spot) => spot.inward) : spots), worst);
+    worst = wider + farthest(probes, cellsOf(visible(spots, filled)), worst);
   }
   return worst;
 }

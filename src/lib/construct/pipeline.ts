@@ -35,6 +35,8 @@ export interface PipelineRun {
   fit: FitResult;
   /** What the proportion stage starts from: `fit`, or the outline as last edited by hand. */
   base: FitResult;
+  /** The scale that an edit by hand was made on. The sizes it had there are part of `base` since. */
+  editedOn?: "golden" | "grid";
   model: LogoModel;
   report: ProportionReport;
 }
@@ -167,12 +169,14 @@ export function relabel(run: PipelineRun, model: LogoModel): PipelineRun {
 
 /** Make a hand-edited model the starting point for every later proportion change. */
 export function adoptEdit(run: PipelineRun, model: LogoModel): PipelineRun {
-  return { ...relabel(run, model), base: { model, evidence: outlineEvidence(model) } };
+  const { system, strength } = run.options.proportions;
+  const editedOn = system !== "none" && strength > 0 ? system : run.editedOn;
+  return { ...relabel(run, model), base: { model, evidence: outlineEvidence(model) }, editedOn };
 }
 
 export const isEdited = (run: PipelineRun): boolean => run.base !== run.fit;
 
 /** Back to what the machine made of the upload, in the current proportion system. */
 export function dropEdits(run: PipelineRun): PipelineRun {
-  return { ...run, base: run.fit, ...proportioned(run.fit, run.options) };
+  return { ...run, base: run.fit, editedOn: undefined, ...proportioned(run.fit, run.options) };
 }

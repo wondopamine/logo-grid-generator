@@ -98,9 +98,9 @@ class Engine {
   private readonly points: PointPull[][];
   private readonly values: { target: Float64Array; w: [number, number, number] }[][];
   /** Per block: 3 x 3 curvature, its inverse and the gradient. */
-  private readonly h: Float64Array;
+  private h: Float64Array;
   private readonly inv: Float64Array;
-  private readonly grad: Float64Array;
+  private grad: Float64Array;
 
   constructor(problem: RelaxProblem) {
     this.ids = Object.keys(problem.shapes);
@@ -309,29 +309,26 @@ class Engine {
     }
   }
 
-  /** Pull energy; also fills curvature and gradient when asked. */
-  private energy(raw: Float64Array, derivatives: boolean): number {
+  /** Pull energy; also fills in its curvature and gradient. */
+  private energy(raw: Float64Array, h: Float64Array, grad: Float64Array): number {
     let total = 0;
     const H = new Float64Array(6);
     const G = new Float64Array(3);
-    if (derivatives) {
-      this.h.fill(0);
-      this.grad.fill(0);
-    }
+    h.fill(0);
+    grad.fill(0);
     for (let b = 0; b < this.blocks.length; b++) {
       const block = this.blocks[b];
       for (const i of block.twin >= 0 ? [block.owner, block.twin] : [block.owner]) {
         H.fill(0);
         G.fill(0);
         total += this.shapeEnergy(raw, i, H, G);
-        if (!derivatives) continue;
         const flip = i === block.twin ? -1 : 1;
         const full = [H[0], H[1] * flip, H[2] * flip, H[1] * flip, H[3], H[4], H[2] * flip, H[4], H[5]];
         const gv = [G[0] * flip, G[1], G[2]];
         block.vars.forEach((v, row) => {
-          this.grad[b * 3 + row] += gv[v];
+          grad[b * 3 + row] += gv[v];
           block.vars.forEach((w, col) => {
-            this.h[b * 9 + row * 3 + col] += full[v * 3 + w];
+            h[b * 9 + row * 3 + col] += full[v * 3 + w];
           });
         });
       }
@@ -377,7 +374,7 @@ class Engine {
         } else {
           const dx = points[k] - p0;
           const dy = points[k + 1] - p1;
-          const d = Math.hypot(dx, dy) || 1e-9;
+          const d = Math.sqrt(dx * dx + dy * dy) || 1e-9;
           e = d - p2;
           j0 = -dx / d;
           j1 = -dy / d;
@@ -468,8 +465,10 @@ class Engine {
     let trial: Float64Array = new Float64Array(this.raw.length);
     let idle = 0;
     let closing = false;
+    // What is worked out for a step that is taken serves as the start of the next one.
+    let ahead: { h: Float64Array; grad: Float64Array } = { h: new Float64Array(this.h.length), grad: new Float64Array(this.grad.length) };
+    let energy = this.energy(this.raw, this.h, this.grad);
     for (let iter = 0; iter < maxIterations && this.blocks.length > 0; iter++) {
-      const energy = this.energy(this.raw, true);
       // Without pulls a step is the shortest way to closed joints, which converges at once.
       if (closing) this.grad.fill(0);
       for (let k = 0; k < count; k++) {
@@ -479,6 +478,7 @@ class Engine {
       const bad = merit(this.raw, true);
       let accepted = false;
       let size = 0;
+      let reached = 0;
       for (let attempt = 0; attempt < 8 && !accepted; attempt++) {
         this.invertBlocks(damping);
         const push = this.direction(bA, bB, J, step);
@@ -487,7 +487,8 @@ class Engine {
         this.move(trial, step);
         const nextBad = merit(trial, false);
         const before = energy + penalty * bad;
-        const after = this.energy(trial, false) + penalty * nextBad;
+        reached = this.energy(trial, ahead.h, ahead.grad);
+        const after = reached + penalty * nextBad;
         if (Number.isFinite(after) && after <= before + 1e-12 * Math.abs(before) + 1e-15) accepted = true;
         // Close to the solution round-off hides the last bit of progress; closing the gap decides.
         else if (Number.isFinite(after) && nextBad < 0.5 * bad && size < 10 * precision) accepted = true;
@@ -495,6 +496,11 @@ class Engine {
       }
       if (!accepted) break;
       [this.raw, trial] = [trial, this.raw];
+      const last = { h: this.h, grad: this.grad };
+      this.h = ahead.h;
+      this.grad = ahead.grad;
+      ahead = last;
+      energy = reached;
       damping = Math.max(damping / 6, 1e-9);
       const now = merit(this.raw, false);
       if (size < precision || closing) {

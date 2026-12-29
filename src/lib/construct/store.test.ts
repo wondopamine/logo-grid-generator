@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ringWithDot, roundedSquare } from "./fixtures";
+import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { modelBounds } from "./path";
+import { isEdited } from "./pipeline";
 import { sceneOf } from "./scene";
 import { chosen, findAdded, findCircle, useStudio, type NewShape } from "./store";
 import { blank, rasterize, sketch } from "./test-raster";
-import type { CircleShape, RasterImage } from "./types";
+import { PHI, type CircleShape, type RasterImage } from "./types";
 
 const logo = rasterize(ringWithDot(), 500);
 const pristine = useStudio.getState();
@@ -15,6 +16,7 @@ const circles = () =>
   Object.values(state().drawing!.run.model.shapes)
     .filter((s): s is CircleShape => s.kind === "circle")
     .sort((a, b) => a.r - b.r);
+const tally = () => sceneOf(state().drawing!).tally;
 const settled = () => vi.waitFor(() => expect(state().busy).toBeNull(), { timeout: 5000 });
 
 beforeEach(async () => {
@@ -227,6 +229,48 @@ describe("added circles and hidden guides", () => {
   });
 });
 
+describe("the line of a line logo", () => {
+  const width = () => state().drawing!.run.model.layers[0].strokeWidth;
+
+  it("takes another width in one step, and keeps it when the outline is edited or put on a scale", async () => {
+    await load(sketch(lineS(), { size: 600 }), "line.jpg");
+    expect(state().drawing!.run.trace.kind).toBe("line");
+    const traced = width();
+    const steps = state().past.length;
+    for (const w of [20, 25, 30]) state().setPenWidth(w, true);
+    state().endGesture();
+    await settled();
+    expect(width()).toBe(30);
+    expect(state().past).toHaveLength(steps + 1);
+    const [small] = circles();
+    state().setShape(small.id, { r: small.r + 2 }, "Resize circle");
+    state().setProportions({ system: "grid" });
+    await settled();
+    expect(width()).toBe(30);
+    expect(isEdited(state().drawing!.run)).toBe(true);
+    for (let i = 0; i < 3; i++) state().undo();
+    expect(width()).toBe(traced);
+  });
+});
+
+describe("edits made on a scale", () => {
+  it("say which one, until they are reset", async () => {
+    const [dot] = circles();
+    state().setShape(dot.id, { r: dot.r + 1 }, "Resize circle");
+    expect(state().drawing!.run.editedOn).toBeUndefined();
+    state().setProportions({ system: "golden" });
+    await settled();
+    expect(state().drawing!.run.editedOn).toBeUndefined();
+    state().stepSize(dot.id, 1);
+    state().setProportions({ system: "none" });
+    await settled();
+    expect(state().drawing!.run.editedOn).toBe("golden");
+    state().resetEdits();
+    expect(state().drawing!.run.editedOn).toBeUndefined();
+    expect(circles()[0].r).toBeCloseTo(dot.r, 6);
+  });
+});
+
 describe("designing on a blank grid", () => {
   const logoOf = () => sceneOf(state().drawing!).model;
   const area = () => {
@@ -295,10 +339,10 @@ describe("designing on a blank grid", () => {
   it("counts only circles that are part of the logo", () => {
     state().addCircle({ x: 500, y: 500 }, 100);
     state().setOp("guide");
-    expect(sceneOf(state().drawing!).report.total).toBe(0);
+    expect(tally().circles.total).toBe(0);
     expect(sceneOf(state().drawing!).labels).toHaveProperty(state().selection!);
     state().setOp("add");
-    expect(sceneOf(state().drawing!).report).toMatchObject({ total: 1, onScale: 1 });
+    expect(tally().circles).toEqual({ total: 1, sized: 1, placed: 1 });
   });
 
   it("copies and mirrors", () => {
@@ -339,10 +383,48 @@ describe("designing on a blank grid", () => {
     expect(at()).toEqual(start);
   });
 
-  it("counts the two ends of a pill as two circles, and hides them with the switch", () => {
+  it("counts every shape in the list, a rectangle as one, whether or not its edge is left", async () => {
+    state().setProportions({ system: "grid", divisions: 32 });
+    await settled();
+    state().addShape({ kind: "circle", cx: 500, cy: 500, r: 60 });
+    state().addShape({ kind: "circle", cx: 500, cy: 500, r: 160 });
+    state().addShape({ kind: "rect", cx: 500, cy: 700, width: 200, height: 80, radius: 13, angle: 0 });
+    expect(tally()).toEqual({ circles: { total: 2, sized: 2, placed: 2 }, rects: { total: 1, sized: 1, placed: 1 } });
+    state().setShape("added-2", { cx: 511, cy: 487 }, "Move circle");
+    state().setShape("added-3", { angle: 0.4 }, "Turn rectangle");
+    expect(tally()).toEqual({ circles: { total: 2, sized: 2, placed: 1 }, rects: { total: 1, sized: 1, placed: 0 } });
+    state().snapToScale("added-2");
+    expect(findCircle(state().drawing!, "added-2")).toMatchObject({ cx: 510, cy: 490, r: 160 });
+    state().setShape("added-2", { r: 155 }, "Resize circle");
+    expect(tally().circles).toEqual({ total: 2, sized: 1, placed: 1 });
+  });
+
+  it("steps from size to size, and stops where there is none", async () => {
+    state().setProportions({ system: "grid", divisions: 32 });
+    await settled();
+    state().addShape({ kind: "circle", cx: 500, cy: 500, r: 24 });
+    const r = () => findCircle(state().drawing!, "added-1")!.r;
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      state().stepSize("added-1", -1);
+      seen.push(r());
+    }
+    expect(seen).toEqual([20, 10, 10, 10]);
+    state().addShape({ kind: "rect", cx: 500, cy: 500, width: 40, height: 30, radius: 5, angle: 0 });
+    state().stepSize("added-2", 1);
+    expect(findAdded(state().drawing!, "added-2")).toMatchObject({ width: 60, height: 50, radius: 5 });
+    for (let i = 0; i < 5; i++) state().stepSize("added-2", -1);
+    expect(findAdded(state().drawing!, "added-2")).toMatchObject({ width: 20, height: 10 });
+    state().setProportions({ system: "golden" });
+    await settled();
+    state().stepSize("added-2", 1);
+    expect(findAdded(state().drawing!, "added-2")).toMatchObject({ width: 20 * PHI, height: 10 * PHI, radius: 5 * PHI });
+  });
+
+  it("counts a pill as one shape, and hides its round ends with the switch", () => {
     state().addShape({ kind: "rect", cx: 500, cy: 500, width: 294, height: 120, radius: 60, angle: 0 });
     state().addShape({ kind: "circle", cx: 500, cy: 200, r: 60 });
-    expect(sceneOf(state().drawing!).report.total).toBe(3);
+    expect(tally()).toMatchObject({ circles: { total: 1 }, rects: { total: 1 } });
     const drawn = () => sceneOf(state().drawing!).guides.filter((g) => g.type === "circle").length;
     expect(drawn()).toBe(3);
     state().setGuides({ circles: false });

@@ -170,7 +170,7 @@ export function SliderField({
         </span>
         {readout ? <span className="font-mono text-xs text-[var(--slate-11)]">{readout}</span> : null}
       </div>
-      <Range aria-labelledby={id} value={value} min={min} max={max} step={step} disabled={disabled} onChange={onChange} onCommit={onCommit} />
+      <Range aria-labelledby={id} aria-valuetext={readout} value={value} min={min} max={max} step={step} disabled={disabled} onChange={onChange} onCommit={onCommit} />
       {ends ? (
         <div className="-mt-1 flex justify-between text-xs text-[var(--slate-11)]">
           <span>{ends[0]}</span>

@@ -7,8 +7,8 @@ The outline is not a picture with circles drawn over it. It is made of the circl
 ## What it does
 
 - **Reads an upload.** Solid logos, drawn outlines and single-line drawings are traced and rebuilt from as few circles and lines as follow the shape. The panel says how far the result is from the upload.
-- **Puts it on a scale.** Radii go to steps of the golden ratio, or radii and centres go to a square grid. Circles that cannot follow without breaking the shape are left alone and reported as off scale.
-- **Lets you reshape it.** Drag a circle by its edge or its centre and the outline follows.
+- **Puts it on a scale.** Radii go to steps of the golden ratio, or radii and centres go to a square grid. Circles that cannot follow without breaking the shape are left alone. The panel counts what is on the scale, and on a grid it counts a circle only when its centre is on the lines too.
+- **Lets you reshape it.** Drag a circle by its edge or its centre and the outline follows. Line drawings have an adjustable line thickness, and Mirror makes both halves the same.
 - **Lets you draw.** Add circles and rectangles, or cut them out. Circles you draw take a golden size or a place on the grid, and stop where they touch another shape. The pointer names a relation only while it holds.
 - **Makes overlaps.** Intersect keeps the common part of a shape and the ones it touches, such as a leaf from two circles. The result moves, mirrors, resizes and cuts as one, and other shapes stay as they are.
 - **Exports** the logo, the grid, or both, as SVG or PNG.

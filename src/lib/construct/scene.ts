@@ -1,12 +1,21 @@
 /** What a drawing looks like: the one description that the canvas, the lists and the exports share. */
-import { addedPath, asCircle, isAdded, ownerOf, rectLabel } from "./added";
+import { addedPath, asCircle, isAdded, isOnLines, ownerOf, rectLabel } from "./added";
 import { combineShapes, type AddedShape } from "./combine";
 import { buildGuides } from "./guides";
 import { modelBounds } from "./path";
-import { describeProportions } from "./proportions";
+import { describeProportions, distinctCircles } from "./proportions";
 import type { PipelineRun } from "./pipeline";
 import type { Drawing } from "./store";
 import { ARTBOARD, type CircleShape, type GuideItem, type LogoModel, type ProportionReport, type Pt } from "./types";
+
+/** A rectangle is one shape, whatever its corners measure. */
+interface Tally {
+  total: number;
+  /** Of a size that is on the scale. For a rectangle that means its two sides. */
+  sized: number;
+  /** Of these, the ones that are in a place of the grid as well. The same number for a scale without places. */
+  placed: number;
+}
 
 export interface Scene {
   /** The finished logo: the traced outline with every added shape applied. */
@@ -19,8 +28,10 @@ export interface Scene {
   guides: GuideItem[];
   /** Shape id -> how its size reads in the current system. Added shapes included. */
   labels: Record<string, string>;
-  /** The proportions of the finished logo. Shapes that are only guides do not count. */
-  report: ProportionReport;
+  /** How much of the logo is on the scale. Shapes that are only guides do not count. */
+  tally: { circles: Tally; rects: Tally };
+  /** Added shapes that do something to the logo. */
+  working: AddedShape[];
   /** A proportion system is on, so a circle without a label is off its scale. */
   scaled: boolean;
   /** Middle of the composition. It stays put while shapes are added around it. */
@@ -39,6 +50,22 @@ function addedLabels(run: PipelineRun, added: AddedShape[]): Record<string, stri
     if (label) labels[shape.id] = label;
   }
   return labels;
+}
+
+/** Shapes that the list has and that are part of the logo, including those that a later one covers. */
+function tallyOf({ options, report }: PipelineRun, skeleton: LogoModel, own: ProportionReport, working: AddedShape[], labels: Record<string, string>): Scene["tally"] {
+  const traced = distinctCircles(Object.values(skeleton.shapes).filter((s): s is CircleShape => s.kind === "circle" && !isAdded(s.id)));
+  const sized = traced.filter((c) => own.labels[c.id] !== undefined);
+  const count = (kind: AddedShape["kind"]): Tally => {
+    const shapes = working.filter((s) => s.kind === kind);
+    const fitting = shapes.filter((s) => labels[s.id] !== undefined);
+    return { total: shapes.length, sized: fitting.length, placed: fitting.filter((s) => isOnLines(s, options.proportions, report.unit)).length };
+  };
+  const added = count("circle");
+  return {
+    circles: { total: traced.length + added.total, sized: sized.length + added.sized, placed: sized.filter((c) => own.placed[c.id]).length + added.placed },
+    rects: count("rect"),
+  };
 }
 
 /** The middle of the logo as uploaded, or of the artboard. */
@@ -70,6 +97,7 @@ function build(drawing: Drawing): Scene {
   const skeleton = lines ? combineShapes(run.model, custom, { strokes: "centre", groups }) : model;
   const report = skeleton === run.model ? run.report : describeProportions(skeleton, run.options.proportions, run.report.unit || undefined, isAdded);
   const labels = { ...report.labels, ...addedLabels(run, custom) };
+  const working = custom.filter((c) => c.op !== "guide" && (c.group === undefined || groups[c.group] !== "guide"));
   const centre = centreOf(run);
   // Hiding a rectangle hides its sides and corners with it.
   const parts = Object.keys(skeleton.shapes).filter((id) => ownerOf(id) !== id && hidden.has(ownerOf(id)));
@@ -77,7 +105,8 @@ function build(drawing: Drawing): Scene {
     model,
     skeleton,
     labels,
-    report,
+    tally: tallyOf(run, skeleton, report, working, labels),
+    working,
     scaled: run.options.proportions.system !== "none" && run.report.unit > 0,
     centre,
     guides: buildGuides({

@@ -62,6 +62,13 @@ export function stepFrom(r: number, direction: 1 | -1, options: ProportionOption
   return step >= SMALLEST ? step : null;
 }
 
+/** Every step from `least` to `most`. Empty without a scale. */
+export function stepsBetween(least: number, most: number, options: ProportionOptions, unit: number): number[] {
+  const steps: number[] = [];
+  for (let step = stepFrom(least, 1, options, unit); step !== null && step <= most; step = stepFrom(step, 1, options, unit)) steps.push(step);
+  return steps;
+}
+
 /** The nearest line or half line of the grid. */
 export function onHalfLine(v: number, module: number): number {
   const halves = Math.round((Math.abs(v - MIDDLE) * 2) / module - TOWARDS_MIDDLE);

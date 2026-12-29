@@ -261,7 +261,9 @@ class Pricer {
    * It is shorter than the outline that is allowed to go astray at a corner, so nothing else stands up for it.
    */
   strokeEnd(before: Piece | null, after: Piece | null): Piece | null {
-    const { limits } = this;
+    const { limits, axis } = this;
+    // The loose end of a mirrored line has no other side to go across to.
+    if ((!before && !axis?.start) || (!after && !axis?.end)) return null;
     const at = before ? before.to : after!.from;
     const a = this.side(before, at) ?? this.reflect(this.side(after, at));
     const b = this.side(after, at) ?? this.reflect(this.side(before, at));

@@ -485,6 +485,20 @@ describe("fitTrace with a mirror axis", () => {
     expect(start!.x + end!.x).toBeCloseTo(1000, 6);
     expect(start!.y).toBeCloseTo(end!.y, 6);
   });
+
+  it("ends both legs of an open line at the same height", () => {
+    const leg = Array.from({ length: 240 }, (_, i) => ({ x: 280, y: 760 - i }));
+    const across = ({ x, y }: Pt) => ({ x: 1000 - x, y });
+    for (const seed of [1, 2, 3]) {
+      const left = wobbly(evenly({ points: [...leg, ...arc(500, 520, 220, -Math.PI, -Math.PI / 2)], closed: false }), 3, seed).points.filter((p) => p.x < 499.5);
+      const { model } = fit([{ points: [...left, ...left.map(across).reverse()], closed: false }], { rough: true, mirrorX: 500 });
+      expectMirrored(model);
+      const { start, end } = model.layers[0].loops[0];
+      expect(end!.x).toBeCloseTo(1000 - start!.x, 6);
+      expect(end!.y).toBeCloseTo(start!.y, 6);
+      expect(dist(start!, left[0])).toBeLessThan(5);
+    }
+  });
 });
 
 describe("fitted models downstream", () => {

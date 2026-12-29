@@ -1,7 +1,7 @@
 /** Everything the editor knows, and the history of the drawing. */
 import { create } from "zustand";
 import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
-import { asCircle, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
+import { asCircle, circleOnScale, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
 import { combineShapes, NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
 import { clamp } from "./geometry";
 import { blockOf, freeId, isWaiting, moveInOrder, settleIntersect, tidy, ungroup, withCopies, without, type Stack } from "./groups";
@@ -10,7 +10,7 @@ import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOpti
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
 import { modelBounds } from "./path";
 import { reshape } from "./reshape";
-import { EXACT, goldenStep, nearestStep } from "./scale";
+import { EXACT, goldenStep, stepFrom } from "./scale";
 import { centreOf } from "./scene";
 import { applyTheme, defaultStyle, THEMES } from "./themes";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
@@ -107,6 +107,8 @@ export interface StudioState {
   openBlank: () => void;
   setTrace: (patch: Partial<TraceOptions>, live?: boolean) => void;
   setDetail: (detail: number, live?: boolean) => void;
+  /** Thickness of the lines of a line logo. null takes it from the upload. */
+  setPenWidth: (width: number | null, live?: boolean) => void;
   setProportions: (patch: Partial<ProportionOptions>, live?: boolean) => void;
   toggleRegion: (id: string) => void;
   resetEdits: () => void;
@@ -121,7 +123,7 @@ export interface StudioState {
   dragShapes: (patches: AddedPatches) => void;
   setShape: (id: string, patch: ShapePatch | AddedPatch, label: string) => void;
   setShapes: (patches: AddedPatches, label: string) => void;
-  /** A circle goes to the next size. Several shapes grow or shrink together. */
+  /** One shape goes to the next size. Several grow or shrink together. */
   stepSize: (ids: Ids, direction: 1 | -1) => void;
 
   /** Adds a shape that does what `op` says and selects it. Part of the open gesture, if there is one. */
@@ -580,6 +582,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       setOptions(label, live, { ...options, trace });
     },
     setDetail: (detail, live = false) => setOptions("Change detail", live, { ...get().options, detail }),
+    setPenWidth: (penWidth, live = false) => setOptions("Change line thickness", live, { ...get().options, penWidth }),
     setProportions: (patch, live = false) => {
       const { options } = get();
       const label = "system" in patch ? "Change proportions" : "strength" in patch ? "Change strength" : "divisions" in patch ? "Change divisions" : "Half steps";
@@ -654,22 +657,24 @@ export const useStudio = create<StudioState>()((set, get) => {
         setShapes(Object.fromEntries(shapes.map((s) => [s.id, grown(s)])), "Resize shapes");
         return;
       }
-      const [id] = [ids].flat();
-      const circle = findCircle(drawing, id);
-      if (!circle) return;
       const { unit } = drawing.run.report;
-      let r = Math.max(MIN_RADIUS, circle.r + direction);
-      if (options.proportions.system !== "none" && unit > 0) {
-        // Walk outwards until the scale hands back a different step.
-        for (let probe = circle.r * (direction > 0 ? 1.02 : 0.98); probe > MIN_RADIUS && probe < ARTWORK_SIZE * 4; probe *= direction > 0 ? 1.02 : 0.98) {
-          const step = snapRadius(probe, options.proportions, unit);
-          if ((step - circle.r) * direction > 0.01) {
-            r = step;
-            break;
-          }
-        }
+      const { proportions } = options;
+      const scaled = proportions.system !== "none" && unit > 0;
+      const [rect] = shapes;
+      if (rect?.kind === "rect") {
+        const { width, height, radius } = rect;
+        // Half a module on every side keeps the sides on the grid. Any other size grows in proportion.
+        const factor = (scaled ? PHI ** goldenStep(proportions) : FREE_STEP) ** direction;
+        const patch =
+          scaled && proportions.system === "grid"
+            ? { width: width + direction * unit, height: height + direction * unit }
+            : { width: width * factor, height: height * factor, radius: radius * factor };
+        if (Math.min(patch.width, patch.height) >= (scaled && proportions.system === "grid" ? unit / 2 - EXACT : MIN_RADIUS)) setShape(rect.id, patch, "Resize rectangle");
+        return;
       }
-      setShape(id, { r }, "Resize circle");
+      const circle = findCircle(drawing, [ids].flat()[0]);
+      const r = circle && (scaled ? stepFrom(circle.r, direction, proportions, unit) : Math.max(MIN_RADIUS, circle.r + direction));
+      if (circle && r !== null && r <= LARGEST) setShape(circle.id, { r }, "Resize circle");
     },
 
     addShape: (added) => {
@@ -729,7 +734,10 @@ export const useStudio = create<StudioState>()((set, get) => {
         return;
       }
       const circle = drawing && findCircle(drawing, id);
-      if (circle) setShape(id, { r: nearestStep(circle.r, options.proportions, unit) }, "Snap to scale");
+      if (!circle) return;
+      const { cx, ...rest } = circleOnScale(circle, options.proportions, unit);
+      // Mirror holds some on the centre line, wherever that is.
+      setShape(id, cx === undefined || isOnAxis(drawing, id) ? rest : { cx, ...rest }, "Snap to scale");
     },
     duplicate: (ids, mirrored = false) => {
       settle();

@@ -129,16 +129,24 @@ const isOnEnd = ({ angle }: AddedRect) => Math.abs(Math.sin(angle)) > 0.5;
 
 const hasScale = ({ system }: ProportionOptions, unit: number) => system !== "none" && unit > 0;
 
+/** Whether a circle has its centre on the grid, or a rectangle its sides. Always true of a system without places. */
+export function isOnLines(shape: AddedShape, options: ProportionOptions, unit: number): boolean {
+  if (options.system !== "grid") return true;
+  if (shape.kind === "circle") return isPlaced(shape, options, unit, true);
+  if (!isUpright(shape)) return false;
+  const [across, down] = isOnEnd(shape) ? [shape.height, shape.width] : [shape.width, shape.height];
+  return [-0.5, 0.5].every((side) => isPlaced({ cx: shape.cx + side * across, cy: shape.cy + side * down }, options, unit, true));
+}
+
 /** Whether snapping has nothing left to do: size and corner radius are on the scale, and on the grid the place is too. */
 export function fits(shape: AddedShape, options: ProportionOptions, unit: number): boolean {
   if (!hasScale(options, unit)) return true;
-  if (shape.kind === "circle") return radiusLabel(shape.r, options, unit, true) !== null && isPlaced(shape, options, unit, true);
+  if (shape.kind === "circle") return radiusLabel(shape.r, options, unit, true) !== null && isOnLines(shape, options, unit);
   const radius = cornerRadius(shape);
   if (rectLabel(shape, options, unit) === null) return false;
   if (radius > EXACT && !isPill(shape) && radiusLabel(radius, options, unit, true) === null) return false;
-  if (!isUpright(shape)) return true;
-  const [across, down] = isOnEnd(shape) ? [shape.height, shape.width] : [shape.width, shape.height];
-  return [-0.5, 0.5].every((side) => isPlaced({ cx: shape.cx + side * across, cy: shape.cy + side * down }, options, unit, true));
+  // One that was turned keeps its angle, so its sides have no lines to go to.
+  return !isUpright(shape) || isOnLines(shape, options, unit);
 }
 
 /** The same shape with its size on the scale, and on the grid in the nearest place there. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { drift } from "./drift";
+import { drift, shift } from "./drift";
 import { lineS, ringWithDot } from "./fixtures";
 import { sampleLoop } from "./path";
 import { ARTWORK_SIZE, type LineShape, type LogoModel, type Loop, type TraceResult } from "./types";
@@ -144,5 +144,26 @@ describe("drift", () => {
 
   it("does not claim more than the upload's pixels can show", () => {
     expect(drift(traceOf(model, 0, 12), model)).toBe(6);
+  });
+});
+
+describe("shift", () => {
+  const before = bars([{ x: 200, y: 200, width: 300, height: 100 }]);
+
+  it("is nothing for an outline that stayed where it was", () => {
+    expect(shift(before, before)).toBe(0);
+    expect(shift(before, structuredClone(before))).toBe(0);
+    expect(shift(lineS(), structuredClone(lineS()))).toBe(0);
+  });
+
+  it("is how far an edge moved, however little", () => {
+    for (const by of [0.1, 4, 25]) expect(shift(before, bars([{ x: 200, y: 200, width: 300 + by, height: 100 }]))).toBeCloseTo(by, 6);
+    expect(shift(bars([{ x: 200, y: 200, width: 325, height: 100 }]), before)).toBeCloseTo(25, 6);
+  });
+
+  it("counts half of what a line got thicker", () => {
+    const thick = structuredClone(lineS());
+    thick.layers[0].strokeWidth += 10;
+    expect(shift(lineS(), thick)).toBeCloseTo(5, 6);
   });
 });

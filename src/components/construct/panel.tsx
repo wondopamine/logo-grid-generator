@@ -1,17 +1,18 @@
 "use client";
 
 import { AlignCenterVertical, ArrowDown, ArrowUp, ChevronDown, Copy, CopyCheck, Eye, EyeOff, FlipHorizontal2, Magnet, Maximize2, Minimize2, PaintBucket, Trash2 } from "lucide-react";
-import { memo, useDeferredValue, useEffect, useState } from "react";
+import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { cornerRadius } from "@/lib/construct/added";
+import { circleFits, cornerRadius, fits, isAdded, isOnLines } from "@/lib/construct/added";
 import type { AddedRect, AddedShape } from "@/lib/construct/combine";
-import { drift } from "@/lib/construct/drift";
+import { drift, shift } from "@/lib/construct/drift";
 import { blocksOf, isWaiting, moveInOrder } from "@/lib/construct/groups";
 import { isEdited, type PipelineRun } from "@/lib/construct/pipeline";
 import { sceneOf } from "@/lib/construct/scene";
-import { chosen, chosenGroup, isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
+import { chosen, chosenGroup, findAdded, findCircle, isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
 import { distinctCircles } from "@/lib/construct/proportions";
+import { radiusLabel, stepsBetween } from "@/lib/construct/scale";
 import { inOwnColors, themeOf, THEMES } from "@/lib/construct/themes";
 import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type LogoModel, type SourceKind } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
@@ -31,8 +32,8 @@ const KIND_NOTES: Record<SourceKind, string> = {
   line: "The pen line itself is the logo, redrawn at one even width.",
 };
 
-/** Tenths of a percent of the logo's size. Beyond this the eye sees that the drawing is off. */
-const POOR_FIT = 30;
+/** Share of the logo's size. Beyond this the eye sees that the drawing is off. */
+const POOR_FIT = 0.03;
 
 /** One decimal, and none when it would be a zero. */
 const tenths = (v: number) => String(Number(v.toFixed(1)));
@@ -48,6 +49,7 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
   const setTool = useStudio((s) => s.setTool);
   const { trace, detail } = drawing.run;
   const kind = options.trace.kind === "auto" ? trace.kind : options.trace.kind;
+  const { applied, reflected } = trace.mirror;
 
   return (
     <div className="space-y-4">
@@ -62,6 +64,9 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
                 : ""
           }`}
         </Note>
+        {trace.leftOut ? (
+          <Note>{`${plural(trace.leftOut, "small part")} of your upload ${trace.leftOut === 1 ? "is" : "are"} left out, being only a few pixels wide. A larger image may bring ${trace.leftOut === 1 ? "it" : "them"} in.`}</Note>
+        ) : null}
       </div>
       <SliderField
         label="Detail"
@@ -79,8 +84,10 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
           onCommit={endGesture}
         />
       ) : null}
+      <PenField drawing={drawing} />
       <SwitchField
         label="Mirror left and right"
+        hint={applied ? (reflected ? "The right half is a copy of the left" : "Both halves are made the same") : undefined}
         checked={options.trace.mirror === "auto" ? trace.mirror.applied : options.trace.mirror === "on"}
         onChange={(on) => setTrace({ mirror: on ? "on" : "off" })}
       />
@@ -90,79 +97,146 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
           {tool === "regions" ? "Done with filled areas" : "Edit filled areas"}
         </Button>
       ) : null}
+      {tool === "regions" && reflected ? <Note>The right half is a copy, so only areas on the left change the logo.</Note> : null}
     </div>
   );
 }
 
-const partsList = (circles: number, lines: number) =>
-  [circles > 0 && plural(circles, "circle"), lines > 0 && plural(lines, "straight edge")].filter(Boolean).join(" and ");
+const THINNEST = 2;
+const THICKEST = 120;
 
-/** How far the traced outline is from the upload. Shapes the user added are not in it: they were never meant to match. */
+/** How thick the lines of a line logo are. With a scale on, it goes from step to step like a radius. */
+function PenField({ drawing }: { drawing: Drawing }) {
+  const setPenWidth = useStudio((s) => s.setPenWidth);
+  const endGesture = useStudio((s) => s.endGesture);
+  const { penWidth, proportions } = useStudio((s) => s.options);
+  const traced = drawing.run.model.layers.find((layer) => layer.mode === "stroke")?.strokeWidth;
+  const { unit } = drawing.run.report;
+  const steps = useMemo(() => stepsBetween(THINNEST, THICKEST, proportions, unit), [proportions, unit]);
+  if (traced === undefined) return null;
+  const width = penWidth ?? traced;
+  const label = steps.length > 0 ? radiusLabel(width, proportions, unit) : null;
+  const nearest = steps.reduce((best, step, i) => (Math.abs(step - width) < Math.abs(steps[best] - width) ? i : best), 0);
+  const readout = `${label ? `${label} · ` : ""}${width.toFixed(1)}`;
+  const shared = { label: "Line thickness", readout, onCommit: endGesture };
+  return (
+    <div>
+      {steps.length > 1 ? (
+        <SliderField {...shared} value={nearest} max={steps.length - 1} onChange={(i) => setPenWidth(steps[i], true)} />
+      ) : (
+        <SliderField {...shared} value={width} min={THINNEST} max={THICKEST} step={0.5} onChange={(value) => setPenWidth(value, true)} />
+      )}
+      {penWidth == null ? null : (
+        <Button variant="outline" size="sm" className="mt-1 text-xs max-[899px]:h-10" onClick={() => setPenWidth(null)}>
+          Back to the thickness of your upload
+        </Button>
+      )}
+    </div>
+  );
+}
+
+const partsList = (parts: (string | false)[]) => {
+  const list = parts.filter((part) => part !== false);
+  return list.length > 1 ? `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}` : list[0];
+};
+
+/** Artboard units below which an outline has not moved. */
+const STILL = 1e-3;
+
+/**
+ * How far the traced outline is from the upload, or from how it was traced once a scale or
+ * an edit moved it. Shapes the user added are not in it: they were never meant to match.
+ */
 const UploadMatch = memo(function UploadMatch({ run, shapes }: { run: PipelineRun; shapes: boolean }) {
-  const { trace, model, options } = run;
-  // Rounded up, so that the claim holds.
-  const tenths = Math.max(1, Math.ceil((drift(trace, model) / ARTWORK_SIZE) * 1000));
-  // The most there is: an edge of the upload has nothing left to go with it.
-  const missing = tenths >= 1000;
-  const share = `${(tenths / 10).toFixed(1)}% of the logo's size`;
+  const { trace, fit, model, options } = run;
   const outline = shapes ? "Without your shapes, the outline" : "The outline";
-  if (options.proportions.system !== "none") {
-    const golden = options.proportions.system === "golden";
-    if (missing) return <>Part of your upload is no longer in the outline.</>;
-    return golden && run.report.total === 0 ? null : <>{`${outline} moved by up to ${share}.`}</>;
+  // Rounded up, so that the claim holds.
+  const share = (distance: number) => `${(Math.max(1, Math.ceil((distance / ARTWORK_SIZE) * 1000 - STILL)) / 10).toFixed(1)}% of the logo's size`;
+  const scaled = options.proportions.system !== "none";
+  if (scaled || isEdited(run)) {
+    const moved = shift(fit.model, model);
+    if (moved < STILL) return null;
+    // An edge that has nothing left to go with it.
+    const text = moved >= ARTWORK_SIZE ? "Part of the outline as it was traced is gone." : `${outline} moved by up to ${share(moved)}.`;
+    if (scaled || !run.editedOn) return <>{text}</>;
+    return <>{`${text} You edited it on ${run.editedOn === "golden" ? "the golden scale" : "the grid"}, so it keeps the sizes from there. Reset edits, under Shapes, goes back to your upload.`}</>;
   }
-  if (isEdited(run)) return missing ? <>Part of your upload is no longer in the outline.</> : <>{`Your edits moved the outline by up to ${share}.`}</>;
-  if (missing) return <>Part of your upload is missing from the outline. Raise Detail, or use a larger image.</>;
-  if (tenths > POOR_FIT) return <>{`In places the outline misses your upload by ${share}. Try another Detail setting or a larger image.`}</>;
-  return <>{`${outline} follows your upload to within ${share}.`}</>;
+  const off = drift(trace, model);
+  const { applied, reflected } = trace.mirror;
+  const upload = trace.leftOut ? "the rest of your upload" : "your upload";
+  if (reflected) return off >= ARTWORK_SIZE ? <>The right half is a copy of the left, so part of your upload is gone.</> : <>{`The right half is a copy of the left, up to ${share(off)} from your upload.`}</>;
+  if (off >= ARTWORK_SIZE) return <>Part of your upload is missing from the outline. Raise Detail, or use a larger image.</>;
+  if (off > POOR_FIT * ARTWORK_SIZE) {
+    if (applied) return <>{`Both halves are made the same, so in places the outline is ${share(off)} from your upload.`}</>;
+    return <>{`In places the outline misses ${upload} by ${share(off)}. Try another Detail setting or a larger image.`}</>;
+  }
+  return <>{`${outline} follows ${upload} to within ${share(off)}.`}</>;
 });
 
-/** Straight stretches of outline. One line can draw several, as the sides of a cross do. */
+/** Straight stretches of the traced outline. One line can draw several, as the sides of a cross do. */
 const straightEdges = ({ layers, shapes }: LogoModel) =>
-  layers.flatMap((layer) => layer.loops.flatMap((loop) => loop.segments)).filter((s) => shapes[s.shape].kind === "line").length;
+  layers.flatMap((layer) => layer.loops.flatMap((loop) => loop.segments)).filter((s) => shapes[s.shape].kind === "line" && !isAdded(s.shape)).length;
 
 /** What the system does to the next shape, for a drawing that has none yet. */
 function ruleFor(golden: boolean, snapping: boolean): string {
   if (!snapping) return `Snap is off, so what you draw can have any size${golden ? "" : " and place"}.`;
   return golden
-    ? "Circles you draw take a golden size, or stop where they touch something. Hold Alt for any size."
-    : "What you draw goes to the grid, or stops where it touches something. Hold Alt to place it freely.";
+    ? "Circles you draw take a golden size, unless they stop where they touch something or at the size of another circle. Hold Alt for any size."
+    : "What you draw goes to the grid, unless it stops where it touches or lines up with something. Hold Alt to place it freely.";
+}
+
+/** Why there is nothing to see, or null when there is. */
+function whyEmpty(drawing: Drawing): string | null {
+  const { model, working } = sceneOf(drawing);
+  if (model.layers.some((layer) => layer.loops.length > 0)) return null;
+  if (drawing.custom.length === 0) return "Nothing drawn yet.";
+  if (working.length === 0) return "There are only guides so far, so there is no logo yet.";
+  if (isBlank(drawing) && !working.some((s) => s.op === "add")) return "Nothing is filled yet. Set a shape to Add.";
+  return "Your shapes leave nothing of the logo.";
 }
 
 /** The state of the drawing in numbers that are measured: the proportions of the finished logo, and its distance from the upload. */
 function ProportionReadout({ drawing }: { drawing: Drawing }) {
-  const { run, custom } = drawing;
-  const { report, skeleton: model } = sceneOf(drawing);
+  const { run } = drawing;
+  const { tally, skeleton, working } = sceneOf(drawing);
   const snapping = useStudio((s) => s.snapping);
+  const { circles, rects } = tally;
   const { system, halfSteps } = run.options.proportions;
   const blank = isBlank(drawing);
-  const empty = model.layers.every((layer) => layer.loops.length === 0);
-  const match = blank ? null : <UploadMatch run={run} shapes={custom.some((c) => c.op !== "guide")} />;
+  const empty = whyEmpty(drawing);
+  const match = blank ? null : <UploadMatch run={run} shapes={working.length > 0} />;
   if (system === "none") {
+    const edges = straightEdges(skeleton);
+    const parts = partsList([circles.total > 0 && plural(circles.total, "circle"), rects.total > 0 && plural(rects.total, "rectangle"), edges > 0 && plural(edges, "straight edge")]);
     return (
       <Note>
-        {empty ? "Nothing drawn yet." : `Built from ${partsList(report.total, straightEdges(model))}.`} {match}
+        {empty ?? `Built from ${parts}.`} {match}
       </Note>
     );
   }
   const golden = system === "golden";
-  const unit = report.unit.toFixed(1);
-  const scale = golden ? `Step 1 is a radius of ${unit}. Each next step is × ${halfSteps ? "1.272, the root of 1.618" : "1.618"}.` : `One module is ${unit}.`;
-  const without = blank
-    ? empty
-      ? ruleFor(golden, snapping)
-      : "No circles yet."
-    : golden
-      ? "No circles here, so the golden ratio changes nothing."
-      : "No circles here. Only level and upright edges can follow the grid.";
-  const result = `${report.onScale} of ${plural(report.total, "circle")} on ${golden ? "the golden scale" : "the grid"}.`;
+  const unit = run.report.unit.toFixed(1);
+  const scale = golden ? `Step 1 is a radius of ${unit}. Each next step is × ${halfSteps ? "1.272, the root of 1.618" : "1.618"}.` : `One module is ${unit}, and half modules count too.`;
+  const without = golden ? "No circles here, so the golden ratio changes nothing." : "No circles here. Only level and upright edges can follow the grid.";
+  // Without places, every shape of the right size is in the right one.
+  const onCircles = circles.total > 0 && `${circles.placed} of ${plural(circles.total, "circle")}`;
+  const onRects = rects.total > 0 && `${rects.placed} of ${plural(rects.total, "rectangle")}`;
+  const between = circles.sized + rects.sized - circles.placed - rects.placed;
+  const counts = golden
+    ? [onCircles && `${onCircles} on the golden scale.`, onRects && `${onRects} in golden proportion.`]
+    : [`${partsList([onCircles, onRects])} on the grid.`, between > 0 && `${between} more ${between === 1 ? "has a grid size, but is" : "have a grid size, but are"} not on its lines.`];
+  const result = circles.total + rects.total > 0 ? counts.filter(Boolean).join(" ") : blank ? null : without;
   return (
     <Note>
-      <span className="block text-[var(--slate-12)]">{report.total > 0 ? result : without}</span>
-      {match} {report.unit > 0 ? scale : null}
+      <span className="block text-[var(--slate-12)]">{empty && drawing.custom.length === 0 ? ruleFor(golden, snapping) : (empty ?? result)}</span>
+      {match} {run.report.unit > 0 ? scale : null}
     </Note>
   );
 }
+
+/** Modules along the longer side of the logo. */
+const FEWEST = 8;
+const MOST = 64;
 
 function ProportionSection({ drawing }: { drawing: Drawing }) {
   const { system, strength, halfSteps, divisions } = useStudio((s) => s.options.proportions);
@@ -200,12 +274,13 @@ function ProportionSection({ drawing }: { drawing: Drawing }) {
       ) : null}
       {system === "grid" || drawing.guides.modules ? (
         <SliderField
-          label={blank ? "Grid modules" : "Modules across the logo"}
-          min={8}
-          max={64}
-          value={divisions}
-          readout={String(divisions)}
-          onChange={(value) => setProportions({ divisions: value }, true)}
+          // Nothing on a blank grid can be counted, so there the size says more. It grows to the right.
+          label={blank ? "Module size" : "Modules along the longer side"}
+          min={FEWEST}
+          max={MOST}
+          value={blank ? FEWEST + MOST - divisions : divisions}
+          readout={blank ? (ARTWORK_SIZE / divisions).toFixed(1) : String(divisions)}
+          onChange={(value) => setProportions({ divisions: blank ? FEWEST + MOST - value : value }, true)}
           onCommit={endGesture}
         />
       ) : null}
@@ -433,18 +508,25 @@ function RectValues({ rect }: { rect: AddedRect }) {
 
 function SnapButton({ id, drawing }: { id: string; drawing: Drawing }) {
   const snapToScale = useStudio((s) => s.snapToScale);
-  const { labels, scaled } = sceneOf(drawing);
-  const onScale = scaled && labels[id] !== undefined;
+  const { scaled } = sceneOf(drawing);
+  const { options, report } = drawing.run;
+  const { proportions } = options;
+  const added = findAdded(drawing, id);
+  const circle = findCircle(drawing, id);
+  const done = scaled && (added ? fits(added, proportions, report.unit) : circle !== null && circleFits(circle, proportions, report.unit));
+  const scale = proportions.system === "grid" ? "grid" : "scale";
+  // A rectangle that is turned can have a grid size, but no place on the grid.
+  const name = added && !isOnLines(added, proportions, report.unit) ? "Has a grid size" : `On the ${scale}`;
   return (
     <Button
       variant="outline"
       className="h-8 flex-1 text-[13px] max-[899px]:h-10"
-      disabled={!scaled || onScale}
+      disabled={!scaled || done}
       title={scaled ? undefined : "Choose Golden ratio or Grid first"}
       onClick={() => snapToScale(id)}
     >
       <Magnet />
-      {onScale ? "On the scale" : "Snap to scale"}
+      {done ? name : `Snap to ${scale}`}
     </Button>
   );
 }
@@ -740,7 +822,7 @@ function ShapesSection({ drawing }: { drawing: Drawing }) {
               <ShapeValues key={line.id} shape={line} drawing={drawing} />
             </div>
           ) : null}
-          {circles.length === 0 ? <Note>Only straight edges. Click one on the canvas to change it.</Note> : null}
+          {circles.length > 0 || line ? null : <Note>{straightEdges(model) > 0 ? "Only straight edges. Click one on the canvas to change it." : "Your shapes leave nothing of it."}</Note>}
           <ul className="space-y-px">
             {circles.map((circle) => (
               <ShapeRow
