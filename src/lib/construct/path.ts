@@ -1,0 +1,144 @@
+import { arcSpan, clamp, dist, nearestOnShape, segmentEnds, TAU } from "./geometry";
+import type { Box, CircleShape, LogoModel, Loop, ModelLayer, Pt } from "./types";
+
+export const num = (v: number) => {
+  const rounded = Number(v.toFixed(3));
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
+const at = (c: CircleShape, a: number): Pt => ({ x: c.cx + c.r * Math.cos(a), y: c.cy + c.r * Math.sin(a) });
+const xy = (p: Pt) => `${num(p.x)} ${num(p.y)}`;
+
+/** SVG path data for one loop. Only M, L, A and Z are used, so arcs stay true arcs. */
+export function loopPath(model: LogoModel, loop: Loop): string {
+  const { shapes } = model;
+  if (loop.closed && loop.segments.length === 1) {
+    const c = shapes[loop.segments[0].shape] as CircleShape;
+    const sweep = loop.segments[0].dir > 0 ? 1 : 0;
+    const r = num(c.r);
+    const east = { x: c.cx + c.r, y: c.cy };
+    const west = { x: c.cx - c.r, y: c.cy };
+    return `M${xy(east)}A${r} ${r} 0 0 ${sweep} ${xy(west)}A${r} ${r} 0 0 ${sweep} ${xy(east)}Z`;
+  }
+
+  let d = "";
+  loop.segments.forEach((segment, i) => {
+    const ends = segmentEnds(loop, i);
+    if (!ends) return;
+    if (!d) d = `M${xy(ends.from)}`;
+    const shape = shapes[segment.shape];
+    if (shape.kind === "line") {
+      d += `L${xy(ends.to)}`;
+      return;
+    }
+    const span = arcSpan(shape, segment.dir, ends.from, ends.to);
+    const r = num(shape.r);
+    const sweep = segment.dir > 0 ? 1 : 0;
+    // Arcs past a half turn are ambiguous from their endpoints alone, so split them.
+    if (span > Math.PI * 0.999) {
+      const a0 = Math.atan2(ends.from.y - shape.cy, ends.from.x - shape.cx);
+      d += `A${r} ${r} 0 0 ${sweep} ${xy(at(shape, a0 + (segment.dir * span) / 2))}`;
+    }
+    d += `A${r} ${r} 0 0 ${sweep} ${xy(ends.to)}`;
+  });
+  return loop.closed ? `${d}Z` : d;
+}
+
+export function layerPath(model: LogoModel, layer: ModelLayer): string {
+  return layer.loops.map((loop) => loopPath(model, loop)).join("");
+}
+
+/** Points along one segment, roughly `step` apart, including its start but not its end. */
+export function sampleSegment(model: LogoModel, loop: Loop, index: number, step: number): Pt[] {
+  const segment = loop.segments[index];
+  const shape = model.shapes[segment.shape];
+  const ends = segmentEnds(loop, index);
+  if (shape.kind === "line") {
+    if (!ends) return [];
+    const n = Math.max(1, Math.ceil(dist(ends.from, ends.to) / step));
+    return Array.from({ length: n }, (_, k) => ({
+      x: ends.from.x + ((ends.to.x - ends.from.x) * k) / n,
+      y: ends.from.y + ((ends.to.y - ends.from.y) * k) / n,
+    }));
+  }
+  const a0 = ends ? Math.atan2(ends.from.y - shape.cy, ends.from.x - shape.cx) : 0;
+  const span = ends ? arcSpan(shape, segment.dir, ends.from, ends.to) : TAU;
+  const n = clamp(Math.ceil((span * shape.r) / step), 1, 4000);
+  return Array.from({ length: n }, (_, k) => at(shape, a0 + (segment.dir * span * k) / n));
+}
+
+export function sampleLoop(model: LogoModel, loop: Loop, step = 2): Pt[] {
+  const points = loop.segments.flatMap((_, i) => sampleSegment(model, loop, i, step));
+  if (!loop.closed && loop.end) points.push(loop.end);
+  return points;
+}
+
+/** Length of outline each shape carries, summed over every segment that uses it. */
+export function shapeLengths(model: LogoModel): Record<string, number> {
+  const lengths: Record<string, number> = {};
+  for (const layer of model.layers) {
+    for (const loop of layer.loops) {
+      loop.segments.forEach((segment, i) => {
+        const shape = model.shapes[segment.shape];
+        const ends = segmentEnds(loop, i);
+        let length = 0;
+        if (shape.kind === "line") length = ends ? dist(ends.from, ends.to) : 0;
+        else length = shape.r * (ends ? arcSpan(shape, segment.dir, ends.from, ends.to) : TAU);
+        lengths[shape.id] = (lengths[shape.id] ?? 0) + length;
+      });
+    }
+  }
+  return lengths;
+}
+
+/** Bounding box of the finished artwork, stroke width included. */
+export function modelBounds(model: LogoModel): Box {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  const add = (p: Pt, pad: number) => {
+    x0 = Math.min(x0, p.x - pad);
+    y0 = Math.min(y0, p.y - pad);
+    x1 = Math.max(x1, p.x + pad);
+    y1 = Math.max(y1, p.y + pad);
+  };
+  for (const layer of model.layers) {
+    const pad = layer.mode === "stroke" ? layer.strokeWidth / 2 : 0;
+    for (const loop of layer.loops) {
+      loop.segments.forEach((segment, i) => {
+        const shape = model.shapes[segment.shape];
+        const ends = segmentEnds(loop, i);
+        if (ends) {
+          add(ends.from, pad);
+          add(ends.to, pad);
+        }
+        if (shape.kind !== "circle") return;
+        // A circle's extremes only count where the arc actually passes through them.
+        const span = ends ? arcSpan(shape, segment.dir, ends.from, ends.to) : TAU;
+        for (let q = 0; q < 4; q++) {
+          const p = at(shape, (q * Math.PI) / 2);
+          if (!ends || arcSpan(shape, segment.dir, ends.from, p) <= span) add(p, pad);
+        }
+      });
+    }
+  }
+  if (x0 > x1) return { x: 0, y: 0, width: 0, height: 0 };
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+/** Largest distance from the source points to the segments that stand for them. */
+export function maxDeviation(model: LogoModel, evidence: Record<string, Pt[][]>): number {
+  let worst = 0;
+  for (const layer of model.layers) {
+    for (const loop of layer.loops) {
+      loop.segments.forEach((segment, i) => {
+        const shape = model.shapes[segment.shape];
+        for (const p of evidence[loop.id]?.[i] ?? []) {
+          worst = Math.max(worst, dist(p, nearestOnShape(shape, p)));
+        }
+      });
+    }
+  }
+  return worst;
+}

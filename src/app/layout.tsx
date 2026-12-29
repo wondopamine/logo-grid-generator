@@ -15,9 +15,9 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "DXD Mark Lab",
+  title: "Logo Grid Generator",
   description:
-    "Build, animate, and export the DXD division mark as a production-ready SVG with its exact geometric construction.",
+    "Turn a logo or a hand-drawn sketch into clean geometry built from circles and lines, then refine it on a golden ratio or module grid and export it as SVG.",
 };
 
 export default function RootLayout({

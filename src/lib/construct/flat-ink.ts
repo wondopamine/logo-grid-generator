@@ -1,0 +1,353 @@
+/** Splits clean graphics (transparent or flat background) into stacked flat-colour layers. */
+import { components, makeField, type Field, type Pixels } from "./raster";
+import type { Box } from "./types";
+
+export interface InkLayer {
+  color: string;
+  /** 0..1 share of each pixel that this layer covers. */
+  cover: Field;
+}
+
+export interface FlatInk {
+  /** Bottom to top. Each layer also covers whatever the layers above it paint on top of it. */
+  layers: InkLayer[];
+  /** The part of the input the covers stand for, in input pixels. */
+  crop: Box;
+}
+
+type Color = [number, number, number, number];
+
+const MAX_LAYERS = 6;
+/** More distinct fills than this is a picture, not a flat logo. */
+const MAX_FILLS = 10;
+const SAME_COLOR = 30;
+
+const hexColor = (c: Color) =>
+  "#" +
+  c
+    .slice(0, 3)
+    .map((v) => Math.round(Math.min(255, Math.max(0, c[3] > 0 ? (v * 255) / c[3] : v))))
+    .map((v) => v.toString(16).padStart(2, "0"))
+    .join("");
+
+const distance2 = (a: ArrayLike<number>, i: number, b: ArrayLike<number>, j: number) =>
+  (a[i] - b[j]) ** 2 + (a[i + 1] - b[j + 1]) ** 2 + (a[i + 2] - b[j + 2]) ** 2 + (a[i + 3] - b[j + 3]) ** 2;
+
+/** Largest difference on any channel. */
+const channelGap = (a: ArrayLike<number>, i: number, b: ArrayLike<number>, j: number) =>
+  Math.max(
+    Math.abs(a[i] - b[j]),
+    Math.abs(a[i + 1] - b[j + 1]),
+    Math.abs(a[i + 2] - b[j + 2]),
+    Math.abs(a[i + 3] - b[j + 3]),
+  );
+
+export interface FlatBackground {
+  color: Color;
+  /** Channel difference that noise in the background can reach. */
+  noise: number;
+}
+
+/** Null when nothing stands out from the background. */
+export function separateFlat(pixels: Pixels, background: FlatBackground): FlatInk | null {
+  const crop = inkBox(pixels, background);
+  if (!crop) return null;
+  const px = cropPixels(pixels, crop);
+  const fills = findFills(px, background);
+  if (!fills) return null;
+  const mix = explainPixels(px, fills);
+  return { layers: stackLayers(px, fills, mix), crop };
+}
+
+function inkBox({ width, height, data }: Pixels, { color, noise }: FlatBackground): Box | null {
+  const blobs = components(width, height, (i) => channelGap(data, i * 4, color, 0) > noise * 2, true);
+  const total = blobs.areas.reduce((a, b) => a + b, 0);
+  const speck = Math.max(3, total * 0.0005);
+  let x0 = width;
+  let y0 = height;
+  let x1 = -1;
+  let y1 = -1;
+  blobs.boxes.forEach((b, id) => {
+    if (id === 0 || blobs.areas[id] < speck) return;
+    x0 = Math.min(x0, b.x0);
+    y0 = Math.min(y0, b.y0);
+    x1 = Math.max(x1, b.x1);
+    y1 = Math.max(y1, b.y1);
+  });
+  if (x1 < 0) return null;
+  x0 = Math.max(0, x0 - 3);
+  y0 = Math.max(0, y0 - 3);
+  return { x: x0, y: y0, width: Math.min(width, x1 + 4) - x0, height: Math.min(height, y1 + 4) - y0 };
+}
+
+function cropPixels(src: Pixels, crop: Box): Pixels {
+  const data = new Float32Array(crop.width * crop.height * 4);
+  for (let y = 0; y < crop.height; y++) {
+    const from = ((y + crop.y) * src.width + crop.x) * 4;
+    data.set(src.data.subarray(from, from + crop.width * 4), y * crop.width * 4);
+  }
+  return { width: crop.width, height: crop.height, data };
+}
+
+interface Fills {
+  /** Fill number of each pixel: 0 background, 1.. palette, 255 = not a plain fill (an edge). */
+  fill: Uint8Array;
+  /** Mean colour per fill number. */
+  colors: Color[];
+}
+
+const EDGE = 255;
+
+/**
+ * Regions grow across small steps in colour only, so a gradient is one region
+ * and two flat colours are two. They grow through calm pixels only: along a
+ * nearly level antialiased edge the shade creeps from one colour to the other.
+ */
+function findFills({ width, height, data }: Pixels, { color: back, noise }: FlatBackground): Fills | null {
+  const n = width * height;
+  const step = Math.max(6, noise);
+  const calm = new Uint8Array(n);
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, i++) {
+      const o = i * 4;
+      calm[i] =
+        (x === 0 || channelGap(data, o, data, o - 4) <= step) &&
+        (x === width - 1 || channelGap(data, o, data, o + 4) <= step) &&
+        (y === 0 || channelGap(data, o, data, o - width * 4) <= step) &&
+        (y === height - 1 || channelGap(data, o, data, o + width * 4) <= step)
+          ? 1
+          : 0;
+    }
+  }
+  const region = new Int32Array(n);
+  const queue = new Int32Array(n);
+  const regions: { area: number; color: Color; spread: number; likeBack: number }[] = [];
+  for (let start = 0; start < n; start++) {
+    if (region[start] || !calm[start]) continue;
+    const id = regions.length + 1;
+    const sum: Color = [0, 0, 0, 0];
+    let squares = 0;
+    let likeBack = 0;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    region[start] = id;
+    while (head < tail) {
+      const i = queue[head++];
+      const x = i % width;
+      const o = i * 4;
+      for (let c = 0; c < 4; c++) {
+        sum[c] += data[o + c];
+        squares += data[o + c] * data[o + c];
+      }
+      if (channelGap(data, o, back, 0) <= noise) likeBack++;
+      // Neighbours of a calm pixel are always within one step of it.
+      if (x > 0 && calm[i - 1] && !region[i - 1]) region[(queue[tail++] = i - 1)] = id;
+      if (x < width - 1 && calm[i + 1] && !region[i + 1]) region[(queue[tail++] = i + 1)] = id;
+      if (i >= width && calm[i - width] && !region[i - width]) region[(queue[tail++] = i - width)] = id;
+      if (i < n - width && calm[i + width] && !region[i + width]) region[(queue[tail++] = i + width)] = id;
+    }
+    const color = sum.map((v) => v / tail) as Color;
+    const variance = squares / tail - color.reduce((a, v) => a + v * v, 0);
+    regions.push({ area: tail, color, spread: Math.sqrt(Math.max(0, variance)), likeBack });
+  }
+
+  const isBack = regions.map((r) => channelGap(r.color, 0, back, 0) <= noise || r.likeBack > r.area / 2);
+  const inkArea = regions.reduce((a, r, i) => a + (isBack[i] ? 0 : r.area), 0);
+  const solid = regions.map((r, i) => !isBack[i] && r.area >= Math.max(4, inkArea * 0.0015));
+  if (!solid.includes(true)) return hairlines(data, region, isBack, back);
+
+  const groups: { color: Color; area: number; gradient: boolean; members: number[] }[] = [];
+  regions
+    .map((r, i) => i)
+    .filter((i) => solid[i])
+    .sort((a, b) => regions[b].area - regions[a].area)
+    .forEach((i) => {
+      const r = regions[i];
+      const gradient = r.spread > 16;
+      const home = groups.find((g) => (gradient && g.gradient) || (!gradient && !g.gradient && distance2(g.color, 0, r.color, 0) < SAME_COLOR ** 2));
+      if (!home) {
+        groups.push({ color: [...r.color], area: r.area, gradient, members: [i] });
+        return;
+      }
+      const total = home.area + r.area;
+      home.color = home.color.map((v, c) => (v * home.area + r.color[c] * r.area) / total) as Color;
+      home.area = total;
+      home.members.push(i);
+    });
+  let kept = groups.filter((g) => g.area >= inkArea * 0.004);
+  if (kept.length > MAX_FILLS) {
+    const area = kept.reduce((a, g) => a + g.area, 0);
+    const color = [0, 1, 2, 3].map((c) => kept.reduce((a, g) => a + g.color[c] * g.area, 0) / area) as Color;
+    kept = [{ color, area, gradient: true, members: groups.flatMap((g) => g.members) }];
+  }
+  kept = kept.sort((a, b) => b.area - a.area).slice(0, MAX_LAYERS);
+
+  const number = new Uint8Array(regions.length).fill(EDGE);
+  isBack.forEach((b, i) => b && (number[i] = 0));
+  kept.forEach((g, k) => g.members.forEach((i) => (number[i] = k + 1)));
+  const fill = new Uint8Array(n);
+  for (let i = 0; i < n; i++) fill[i] = region[i] ? number[region[i] - 1] : EDGE;
+  return { fill, colors: [back, ...kept.map((g) => g.color)] };
+}
+
+/** Lines too thin to have an inside: take the shade furthest from the background as the ink. */
+function hairlines(data: Float32Array, region: Int32Array, isBack: boolean[], back: Color): Fills | null {
+  let strongest = 0;
+  for (let i = 0; i < data.length; i += 4) strongest = Math.max(strongest, distance2(data, i, back, 0));
+  if (strongest === 0) return null;
+  const color: Color = [0, 0, 0, 0];
+  let area = 0;
+  const fill = new Uint8Array(region.length).fill(EDGE);
+  for (let i = 0; i < region.length; i++) {
+    if (region[i] && isBack[region[i] - 1]) fill[i] = 0;
+    if (distance2(data, i * 4, back, 0) < strongest * 0.75) continue;
+    fill[i] = 1;
+    area++;
+    for (let c = 0; c < 4; c++) color[c] += data[i * 4 + c];
+  }
+  return { fill, colors: [back, color.map((v) => v / area) as Color] };
+}
+
+/** Each pixel as `share` of fill `a` and the rest of fill `b`. */
+interface Mix {
+  a: Uint8Array;
+  b: Uint8Array;
+  share: Float32Array;
+}
+
+function explainPixels({ width, height, data }: Pixels, { fill, colors }: Fills): Mix {
+  const n = width * height;
+  const a = fill.slice();
+  const b = fill.slice();
+  const share = new Float32Array(n).fill(1);
+  const REACH = 3;
+  const local = new Float32Array(colors.length * 4);
+  const seen = new Float32Array(colors.length);
+  for (let i = 0; i < n; i++) {
+    if (fill[i] !== EDGE) continue;
+    const x = i % width;
+    const y = (i - x) / width;
+    // Compare with the fills right here, so an edge across a gradient is measured against its local shade.
+    seen.fill(Infinity);
+    for (let dy = -REACH; dy <= REACH; dy++) {
+      if (y + dy < 0 || y + dy >= height) continue;
+      for (let dx = -REACH; dx <= REACH; dx++) {
+        if (x + dx < 0 || x + dx >= width) continue;
+        const j = i + dy * width + dx;
+        const f = fill[j];
+        const d = dx * dx + dy * dy;
+        if (f === EDGE || d >= seen[f]) continue;
+        seen[f] = d;
+        local.set(data.subarray(j * 4, j * 4 + 4), f * 4);
+      }
+    }
+    const near = colors.map((_, f) => f).filter((f) => seen[f] < Infinity);
+    if (near.length < 2) {
+      colors.forEach((c, f) => {
+        if (seen[f] === Infinity) local.set(c, f * 4);
+      });
+      near.splice(0, near.length, ...colors.keys());
+    }
+    let best = Infinity;
+    for (let p = 0; p < near.length; p++) {
+      for (let q = p + 1; q < near.length; q++) {
+        const [f, g] = [near[p] * 4, near[q] * 4];
+        let along = 0;
+        let length = 0;
+        for (let c = 0; c < 4; c++) {
+          const span = local[f + c] - local[g + c];
+          along += (data[i * 4 + c] - local[g + c]) * span;
+          length += span * span;
+        }
+        const t = Math.min(1, Math.max(0, along / (length || 1)));
+        let error = 0;
+        for (let c = 0; c < 4; c++) error += (data[i * 4 + c] - local[g + c] - t * (local[f + c] - local[g + c])) ** 2;
+        if (error >= best) continue;
+        best = error;
+        a[i] = near[p];
+        b[i] = near[q];
+        share[i] = t;
+      }
+    }
+  }
+  return { a, b, share };
+}
+
+function stackLayers({ width, height }: Pixels, { colors }: Fills, { a, b, share }: Mix): InkLayer[] {
+  const n = width * height;
+  const hard = (i: number) => (share[i] >= 0.5 ? a[i] : b[i]);
+  const k = colors.length;
+  const border = new Float64Array(k * k);
+  const area = new Float64Array(k);
+  for (let i = 0; i < n; i++) {
+    const f = hard(i);
+    area[f]++;
+    if (i % width < width - 1) border[f * k + hard(i + 1)]++;
+    if (i < n - width) border[f * k + hard(i + width)]++;
+  }
+
+  // The order that needs the least outline in total is the one that stacks whole shapes:
+  // a plate below its glyph, not a plate with a glyph-shaped hole.
+  let order: number[] = [];
+  let least = Infinity;
+  const rank = new Array<number>(k).fill(0);
+  const visit = (placed: number[], rest: number[]) => {
+    if (rest.length === 0) {
+      let cost = 0;
+      for (let f = 0; f < k; f++) for (let g = 0; g < k; g++) cost += border[f * k + g] * Math.abs(rank[f] - rank[g]);
+      placed.forEach((f, i) => (cost += (area[f] / n) * i));
+      if (cost < least) {
+        least = cost;
+        order = placed;
+      }
+      return;
+    }
+    for (const f of rest) {
+      rank[f] = placed.length + 1;
+      visit([...placed, f], rest.filter((g) => g !== f));
+    }
+  };
+  visit([], Array.from({ length: k - 1 }, (_, i) => i + 1));
+  order.forEach((f, i) => (rank[f] = i + 1));
+
+  return order.map((f, index) => {
+    const cover = makeField(width, height);
+    for (let i = 0; i < n; i++) {
+      cover.data[i] = (rank[a[i]] > index ? share[i] : 0) + (rank[b[i]] > index ? 1 - share[i] : 0);
+    }
+    if (index < order.length - 1) keepOwnParts(cover, (i) => hard(i) === f);
+    return { color: hexColor(colors[f]), cover };
+  });
+}
+
+/** Shapes of higher layers that stand clear of this layer's colour do not belong to it. */
+function keepOwnParts(cover: Field, own: (i: number) => boolean) {
+  const { width, height, data } = cover;
+  const parts = components(width, height, (i) => data[i] >= 0.5, true);
+  const owned = new Float64Array(parts.areas.length);
+  for (let i = 0; i < data.length; i++) if (parts.labels[i] && own(i)) owned[parts.labels[i]]++;
+  const drop = parts.areas.map((area, id) => id > 0 && owned[id] < Math.max(4, area * 0.005));
+  if (!drop.includes(true)) return;
+  const faded = data.slice();
+  for (let i = 0; i < data.length; i++) {
+    const id = parts.labels[i];
+    if (id) {
+      if (drop[id]) faded[i] = 0;
+      continue;
+    }
+    if (data[i] === 0) continue;
+    const x = i % width;
+    for (let dy = -1; dy <= 1 && faded[i] > 0; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const j = i + dy * width + dx;
+        if (x + dx < 0 || x + dx >= width || j < 0 || j >= data.length) continue;
+        if (drop[parts.labels[j]]) {
+          faded[i] = 0;
+          break;
+        }
+      }
+    }
+  }
+  data.set(faded);
+}

@@ -1,5 +1,5 @@
-import { DxdMarkStudio } from "@/components/dxd-mark-studio";
+import { Studio } from "@/components/construct/studio";
 
 export default function Home() {
-  return <DxdMarkStudio />;
+  return <Studio />;
 }
