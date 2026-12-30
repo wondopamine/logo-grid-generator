@@ -15,6 +15,8 @@ interface Spot {
   after: Pt;
   /** Unit vector towards the ink. Null where there is no telling: on a pen line, or with the same on both sides. */
   inward: Pt | null;
+  /** Whether it can be seen: an edge between ink and ink, or paper and paper, does not stand for anything. */
+  seen: boolean;
 }
 
 /** Spots sorted into cells, so that most of them are never looked at. */
@@ -26,6 +28,8 @@ const CELL = 16;
 const FAR = ARTWORK_SIZE;
 /** What is thinner than twice this cannot be seen, like a bar whose sides have fallen together. */
 const HAIR = 0.125;
+/** So many spots on from an edge an outline may be back at one, and what lies between is a sharp tip with paper on both sides. */
+const TIP = 2;
 /** Height of the bands that edges are sorted into to look up what is inside. */
 const BAND = 4;
 
@@ -68,11 +72,12 @@ function spotsOf(tracks: Track[], filled: boolean): Spot[] {
   const spots: Spot[] = [];
   for (const { points, closed } of tracks) {
     const n = points.length;
+    const first = spots.length;
     points.forEach((p, i) => {
       const before = points[i > 0 ? i - 1 : closed ? n - 1 : 0];
       const after = points[i < n - 1 ? i + 1 : closed ? 0 : n - 1];
       if (!ink) {
-        spots.push({ p, before, after, inward: null });
+        spots.push({ p, before, after, inward: null, seen: true });
         return;
       }
       const length = dist(before, after) || 1;
@@ -80,10 +85,22 @@ function spotsOf(tracks: Track[], filled: boolean): Spot[] {
       const y = (after.x - before.x) / length;
       const here = ink(p.x + HAIR * x, p.y + HAIR * y);
       const edge = here !== ink(p.x - HAIR * x, p.y - HAIR * y);
-      spots.push({ p, before, after, inward: edge ? (here ? { x, y } : { x: -x, y: -y }) : null });
+      spots.push({ p, before, after, inward: edge ? (here ? { x, y } : { x: -x, y: -y }) : null, seen: edge });
     });
+    if (ink) showTips(spots.slice(first));
   }
   return spots;
+}
+
+function showTips(loop: Spot[]) {
+  const n = loop.length;
+  const edgeNear = (i: number, way: 1 | -1) => {
+    for (let k = 1; k <= TIP; k++) if (loop[(i + k * way + n) % n]?.inward) return true;
+    return false;
+  };
+  loop.forEach((spot, i) => {
+    if (!spot.seen) spot.seen = edgeNear(i, -1) && edgeNear(i, 1);
+  });
 }
 
 const cellOf = (x: number, y: number) => (x + 4096) * 8192 + y + 4096;
@@ -130,13 +147,6 @@ function farthest(spots: Spot[], cells: Cells, worst: number): number {
   return worst;
 }
 
-/** Spots to measure from, at least STEP apart: the contour is far denser than its shape calls for. */
-function thin(spots: Spot[]): Spot[] {
-  const kept: Spot[] = [];
-  for (const spot of spots) if (kept.length === 0 || dist(spot.p, kept[kept.length - 1].p) >= STEP) kept.push(spot);
-  return kept;
-}
-
 /** One colour of the outline that is measured against. */
 interface Source {
   id: string;
@@ -157,18 +167,16 @@ function sourceOf<K extends TraceResult | LogoModel>(key: K, read: (key: K) => S
 const readTrace = (trace: TraceResult): Source[] =>
   (trace.source ?? trace.layers).map(({ id, paths, mode, strokeWidth }) => {
     const spots = spotsOf(paths, mode === "fill");
-    return { id, strokeWidth, probes: thin(spots), cells: cellsOf(spots) };
+    return { id, strokeWidth, probes: spots, cells: cellsOf(spots) };
   });
 
 const tracksOf = (model: LogoModel, layer: ModelLayer): Track[] => layer.loops.map((loop) => ({ points: sampleLoop(model, loop, STEP), closed: loop.closed }));
 
-/** An edge between ink and ink, or paper and paper, cannot be seen and so does not stand for anything. */
-const visible = (spots: Spot[], filled: boolean) => (filled ? spots.filter((spot) => spot.inward) : spots);
+const visible = (spots: Spot[]) => spots.filter((spot) => spot.seen);
 
 const readModel = (model: LogoModel): Source[] =>
   model.layers.map((layer) => {
-    const filled = layer.mode === "fill";
-    const spots = visible(spotsOf(tracksOf(model, layer), filled), filled);
+    const spots = visible(spotsOf(tracksOf(model, layer), layer.mode === "fill"));
     return { id: layer.id, strokeWidth: layer.strokeWidth, probes: spots, cells: cellsOf(spots) };
   });
 
@@ -192,7 +200,7 @@ function apart(source: Source[], model: LogoModel, worst: number): number {
     // Lines are compared along their middle, so their edges are off by this much more.
     const wider = layer && !filled ? Math.abs(layer.strokeWidth - strokeWidth) / 2 : 0;
     worst = farthest(spots, cells, Math.max(0, worst - wider));
-    worst = wider + farthest(probes, cellsOf(visible(spots, filled)), worst);
+    worst = wider + farthest(probes, cellsOf(visible(spots)), worst);
   }
   return worst;
 }

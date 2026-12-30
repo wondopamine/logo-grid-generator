@@ -1,23 +1,25 @@
 "use client";
 
-import { AlignCenterVertical, ArrowDown, ArrowUp, ChevronDown, Copy, CopyCheck, Eye, EyeOff, FlipHorizontal2, Magnet, Maximize2, Minimize2, PaintBucket, Trash2 } from "lucide-react";
+import { AlignCenterVertical, ArrowDown, ArrowUp, ChevronDown, Copy, CopyCheck, Eye, EyeOff, FlipHorizontal2, Flower2, Magnet, Maximize2, Minimize2, PaintBucket, SquaresIntersect, Trash2 } from "lucide-react";
 import { memo, useDeferredValue, useEffect, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { circleFits, cornerRadius, fits, isAdded, isOnLines } from "@/lib/construct/added";
 import type { AddedRect, AddedShape } from "@/lib/construct/combine";
 import { drift, shift } from "@/lib/construct/drift";
-import { blocksOf, isWaiting, moveInOrder } from "@/lib/construct/groups";
+import { blockOf, blocksOf, canTakeOut, isWaiting, moveInOrder, overlapKind } from "@/lib/construct/groups";
 import { isEdited, type PipelineRun } from "@/lib/construct/pipeline";
 import { sceneOf } from "@/lib/construct/scene";
 import { chosen, chosenGroup, findAdded, findCircle, isBlank, logoColors, useStudio, type Drawing } from "@/lib/construct/store";
 import { distinctCircles } from "@/lib/construct/proportions";
 import { radiusLabel, stepsBetween } from "@/lib/construct/scale";
 import { inOwnColors, themeOf, THEMES } from "@/lib/construct/themes";
-import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type LogoModel, type SourceKind } from "@/lib/construct/types";
+import { inkMiddle, leanOf } from "@/lib/construct/together";
+import { ARTWORK_SIZE, type CircleShape, type GuideSettings, type LineShape, type LogoModel, type SourceKind, type TraceResult } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
-import { ColorInput, Note, NumberInput, OpSwitch, Segmented, SliderField, SwitchField } from "./controls";
+import { ColorInput, Note, NumberInput, OpSwitch, OVERLAP_WORDS, Segmented, SliderField, SwitchField } from "./controls";
+import { moveLostFocus } from "./keyboard";
 import { deleteShapes } from "./use-shortcuts";
 
 const KINDS = [
@@ -40,6 +42,21 @@ const tenths = (v: number) => String(Number(v.toFixed(1)));
 const percent = (v: number) => `${Math.round(v * 100)}%`;
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** What the upload shows and the outline does not have, and what brings it in. */
+function LeftOut({ parts, kind }: { parts: NonNullable<TraceResult["leftOut"]>; kind: SourceKind }) {
+  const { specks = 0, solids = 0, lines = 0, strips = 0 } = parts;
+  const are = (n: number) => (n === 1 ? "is" : "are");
+  const them = (n: number) => (n === 1 ? "it" : "them");
+  return (
+    <>
+      {specks > 0 ? <Note>{`${plural(specks, "small part")} of your upload ${are(specks)} left out, being only a few pixels wide. A larger image may bring ${them(specks)} in.`}</Note> : null}
+      {strips > 0 ? <Note>{`${plural(strips, "thin line")} of another colour ${are(strips)} left out, being only a few pixels wide. A larger image may bring ${them(strips)} in.`}</Note> : null}
+      {solids > 0 ? <Note>{`${plural(solids, "filled part")} of your sketch ${are(solids)} left out. Draw ${them(solids)} with Circle or Rectangle${kind === "solid" ? "" : ", or read the sketch as Solid"}.`}</Note> : null}
+      {lines > 0 ? <Note>{`${plural(lines, "pen line")} ${are(lines)} left out, since ${lines === 1 ? "it encloses" : "they enclose"} nothing. Line keeps ${them(lines)}.`}</Note> : null}
+    </>
+  );
+}
+
 function SourceSection({ drawing }: { drawing: Drawing }) {
   const options = useStudio((s) => s.options);
   const setTrace = useStudio((s) => s.setTrace);
@@ -49,7 +66,8 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
   const setTool = useStudio((s) => s.setTool);
   const { trace, detail } = drawing.run;
   const kind = options.trace.kind === "auto" ? trace.kind : options.trace.kind;
-  const { applied, reflected } = trace.mirror;
+  const { applied, reflected, kept = "left" } = trace.mirror;
+  const copied = kept === "left" ? "right" : "left";
 
   return (
     <div className="space-y-4">
@@ -64,9 +82,7 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
                 : ""
           }`}
         </Note>
-        {trace.leftOut ? (
-          <Note>{`${plural(trace.leftOut, "small part")} of your upload ${trace.leftOut === 1 ? "is" : "are"} left out, being only a few pixels wide. A larger image may bring ${trace.leftOut === 1 ? "it" : "them"} in.`}</Note>
-        ) : null}
+        {trace.leftOut ? <LeftOut parts={trace.leftOut} kind={trace.kind} /> : null}
       </div>
       <SliderField
         label="Detail"
@@ -87,17 +103,28 @@ function SourceSection({ drawing }: { drawing: Drawing }) {
       <PenField drawing={drawing} />
       <SwitchField
         label="Mirror left and right"
-        hint={applied ? (reflected ? "The right half is a copy of the left" : "Both halves are made the same") : undefined}
-        checked={options.trace.mirror === "auto" ? trace.mirror.applied : options.trace.mirror === "on"}
+        hint={applied ? (reflected ? `The ${copied} half is a copy of the ${kept}` : "Both halves are made the same") : undefined}
+        checked={options.trace.mirror === "auto" ? trace.mirror.applied : options.trace.mirror !== "off"}
         onChange={(on) => setTrace({ mirror: on ? "on" : "off" })}
       />
+      {applied && reflected ? (
+        <Segmented
+          label="Half to keep"
+          value={options.trace.mirror === "right" ? "right" : "left"}
+          options={[
+            { value: "left", label: "Keep left half" },
+            { value: "right", label: "Keep right half" },
+          ]}
+          onChange={(half) => setTrace({ mirror: half === "right" ? "right" : "on" })}
+        />
+      ) : null}
       {kind === "outline" && trace.regions.length > 0 ? (
         <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" aria-pressed={tool === "regions"} onClick={() => setTool(tool === "regions" ? "select" : "regions")}>
           <PaintBucket />
           {tool === "regions" ? "Done with filled areas" : "Edit filled areas"}
         </Button>
       ) : null}
-      {tool === "regions" && reflected ? <Note>The right half is a copy, so only areas on the left change the logo.</Note> : null}
+      {tool === "regions" && reflected ? <Note>{`The ${copied} half is a copy, so only areas on the ${kept} change the logo.`}</Note> : null}
     </div>
   );
 }
@@ -128,7 +155,7 @@ function PenField({ drawing }: { drawing: Drawing }) {
       )}
       {penWidth == null ? null : (
         <Button variant="outline" size="sm" className="mt-1 text-xs max-[899px]:h-10" onClick={() => setPenWidth(null)}>
-          Back to the thickness of your upload
+          Back to automatic thickness
         </Button>
       )}
     </div>
@@ -143,13 +170,22 @@ const partsList = (parts: (string | false)[]) => {
 /** Artboard units below which an outline has not moved. */
 const STILL = 1e-3;
 
+/** The same outline with its pen lines as thick as they are in the upload. */
+const asThickAsTraced = (model: LogoModel, { layers }: TraceResult): LogoModel => ({
+  ...model,
+  layers: model.layers.map((layer) => (layer.mode === "stroke" ? { ...layer, strokeWidth: layers.find((l) => l.id === layer.id)?.strokeWidth ?? layer.strokeWidth } : layer)),
+});
+
 /**
  * How far the traced outline is from the upload, or from how it was traced once a scale or
  * an edit moved it. Shapes the user added are not in it: they were never meant to match.
  */
 const UploadMatch = memo(function UploadMatch({ run, shapes }: { run: PipelineRun; shapes: boolean }) {
   const { trace, fit, model, options } = run;
-  const outline = shapes ? "Without your shapes, the outline" : "The outline";
+  // A thickness that was chosen is no fault of the outline, so it is left out of the measure and named.
+  const chosenWidth = options.penWidth != null;
+  const apart = [shapes && "your shapes", chosenWidth && "the thickness you chose"].filter(Boolean).join(" and ");
+  const outline = apart ? `Apart from ${apart}, the outline` : "The outline";
   // Rounded up, so that the claim holds.
   const share = (distance: number) => `${(Math.max(1, Math.ceil((distance / ARTWORK_SIZE) * 1000 - STILL)) / 10).toFixed(1)}% of the logo's size`;
   const scaled = options.proportions.system !== "none";
@@ -161,14 +197,17 @@ const UploadMatch = memo(function UploadMatch({ run, shapes }: { run: PipelineRu
     if (scaled || !run.editedOn) return <>{text}</>;
     return <>{`${text} You edited it on ${run.editedOn === "golden" ? "the golden scale" : "the grid"}, so it keeps the sizes from there. Reset edits, under Shapes, goes back to your upload.`}</>;
   }
-  const off = drift(trace, model);
-  const { applied, reflected } = trace.mirror;
+  const off = drift(trace, chosenWidth ? asThickAsTraced(model, trace) : model);
+  const { applied, reflected, kept = "left" } = trace.mirror;
   const upload = trace.leftOut ? "the rest of your upload" : "your upload";
-  if (reflected) return off >= ARTWORK_SIZE ? <>The right half is a copy of the left, so part of your upload is gone.</> : <>{`The right half is a copy of the left, up to ${share(off)} from your upload.`}</>;
+  if (reflected) {
+    const copy = `The ${kept === "left" ? "right" : "left"} half is a copy of the ${kept}`;
+    return off >= ARTWORK_SIZE ? <>{`${copy}, so part of your upload is gone.`}</> : <>{`${copy}, up to ${share(off)} from your upload.`}</>;
+  }
   if (off >= ARTWORK_SIZE) return <>Part of your upload is missing from the outline. Raise Detail, or use a larger image.</>;
   if (off > POOR_FIT * ARTWORK_SIZE) {
     if (applied) return <>{`Both halves are made the same, so in places the outline is ${share(off)} from your upload.`}</>;
-    return <>{`In places the outline misses ${upload} by ${share(off)}. Try another Detail setting or a larger image.`}</>;
+    return <>{`${apart ? `Apart from ${apart}, in places` : "In places"} the outline misses ${upload} by ${share(off)}. Try another Detail setting or a larger image.`}</>;
   }
   return <>{`${outline} follows ${upload} to within ${share(off)}.`}</>;
 });
@@ -224,7 +263,7 @@ function ProportionReadout({ drawing }: { drawing: Drawing }) {
   const between = circles.sized + rects.sized - circles.placed - rects.placed;
   const counts = golden
     ? [onCircles && `${onCircles} on the golden scale.`, onRects && `${onRects} in golden proportion.`]
-    : [`${partsList([onCircles, onRects])} on the grid.`, between > 0 && `${between} more ${between === 1 ? "has a grid size, but is" : "have a grid size, but are"} not on its lines.`];
+    : [`${partsList([onCircles, onRects])} on the grid.`, between > 0 && `${between}${circles.placed + rects.placed > 0 ? " more" : ""} ${between === 1 ? "has a grid size, but is" : "have a grid size, but are"} not on its lines.`];
   const result = circles.total + rects.total > 0 ? counts.filter(Boolean).join(" ") : blank ? null : without;
   return (
     <Note>
@@ -532,6 +571,55 @@ function SnapButton({ id, drawing }: { id: string; drawing: Drawing }) {
 }
 
 const ICON_BUTTON = "max-[899px]:size-10";
+/** The buttons of a row share its width when there are more of them than fit. */
+const ROW_BUTTON = "min-w-0 shrink max-[899px]:shrink";
+
+/** Copies that spread evenly around the centre of the drawing, as petals do. */
+const ROUNDS = [3, 4, 5, 6, 8, 12];
+
+function RepeatRow({ ids, onDone }: { ids: string[]; onDone: () => void }) {
+  const repeatAround = useStudio((s) => s.repeatAround);
+  return (
+    <div role="group" aria-label="Repeat around the centre" className="flex items-center gap-1">
+      <span className="mr-auto text-xs text-[var(--slate-11)]">Around the centre</span>
+      {ROUNDS.map((count) => (
+        <Button
+          key={count}
+          variant="outline"
+          className="size-7 p-0 font-mono text-xs max-[899px]:size-10"
+          aria-label={`${count} in all`}
+          title={`${count} in all, ${tenths(360 / count)}° apart`}
+          onClick={() => {
+            repeatAround(ids, count);
+            onDone();
+          }}
+        >
+          {count}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
+/** Where several shapes are as one, and which way they lie. */
+function TogetherValues({ shapes }: { shapes: AddedShape[] }) {
+  const setShapes = useStudio((s) => s.setShapes);
+  const turn = useStudio((s) => s.turn);
+  const middle = inkMiddle(shapes);
+  const lean = leanOf(shapes);
+  const move = (dx: number, dy: number) => setShapes(Object.fromEntries(shapes.map((s) => [s.id, { cx: s.cx + dx, cy: s.cy + dy }])), "Move shapes");
+  return (
+    <div className="grid grid-cols-3 gap-1.5">
+      <NumberInput label="X" name="Middle X" value={middle.x} onChange={(x) => move(x - middle.x, 0)} />
+      <NumberInput label="Y" name="Middle Y" value={middle.y} onChange={(y) => move(0, y - middle.y)} />
+      {lean === null ? null : (
+        <span title="The way from the first shape to the second">
+          <NumberInput label="°" name="Angle in degrees, from the first shape to the second" value={(lean * 180) / Math.PI} onChange={(v) => turn(shapes.map((s) => s.id), (v * Math.PI) / 180)} />
+        </span>
+      )}
+    </div>
+  );
+}
 
 /** What can be done with one added shape or with several at once. `whole` is about the overlap they make up. */
 function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing: Drawing; whole?: boolean }) {
@@ -541,7 +629,10 @@ function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing:
   const stepSize = useStudio((s) => s.stepSize);
   const gathering = useStudio((s) => s.gathering);
   const setGathering = useStudio((s) => s.setGathering);
+  const overlap = useStudio((s) => s.overlap);
+  const [repeating, setRepeating] = useState(false);
   const several = ids.length > 1;
+  const kind = overlapKind(drawing.custom, ids);
   const [id] = ids;
   const stuck = (direction: 1 | -1) => moveInOrder(drawing, id, direction, whole).custom === drawing.custom;
   const actions = [
@@ -565,18 +656,28 @@ function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing:
   const gather = "Select others too";
   return (
     <>
-      <div className="flex justify-between gap-0.5">
+      {kind ? (
+        <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" title={OVERLAP_WORDS[kind].title} onClick={() => overlap(ids)}>
+          <SquaresIntersect />
+          {OVERLAP_WORDS[kind].label}
+        </Button>
+      ) : null}
+      <div className="flex justify-between">
         {actions.map(({ name, icon, run, ...rest }) => (
-          <Button key={name} variant="ghost" size="icon" className={cn(ICON_BUTTON, "data-disabled:opacity-50 data-disabled:hover:bg-transparent")} aria-label={name} title={name} disabled={"off" in rest && rest.off} focusableWhenDisabled onClick={run}>
+          <Button key={name} variant="ghost" size="icon" className={cn(ICON_BUTTON, ROW_BUTTON, "data-disabled:opacity-50 data-disabled:hover:bg-transparent")} aria-label={name} title={name} disabled={"off" in rest && rest.off} focusableWhenDisabled onClick={run}>
             {icon}
           </Button>
         ))}
+        <Button variant="ghost" size="icon" className={cn(ICON_BUTTON, ROW_BUTTON, "aria-expanded:bg-[var(--slate-6)]")} aria-label="Repeat around the centre" title="Repeat around the centre" aria-expanded={repeating} onClick={() => setRepeating(!repeating)}>
+          <Flower2 />
+        </Button>
         {drawing.custom.length > ids.length ? (
-          <Button variant="ghost" size="icon" className={cn(ICON_BUTTON, "aria-pressed:bg-[var(--lime-9)] aria-pressed:text-[var(--lime-1)]")} aria-label={gather} title={`${gather} (Shift + click)`} aria-pressed={gathering} onClick={() => setGathering(!gathering)}>
+          <Button variant="ghost" size="icon" className={cn(ICON_BUTTON, ROW_BUTTON, "aria-pressed:bg-[var(--lime-9)] aria-pressed:text-[var(--lime-1)]")} aria-label={gather} title={`${gather} (Shift + click)`} aria-pressed={gathering} onClick={() => setGathering(!gathering)}>
             <CopyCheck />
           </Button>
         ) : null}
       </div>
+      {repeating ? <RepeatRow ids={ids} onDone={() => setRepeating(false)} /> : null}
       {gathering ? <Note>Every shape you click joins the selection. Click it again to leave it out.</Note> : null}
     </>
   );
@@ -585,8 +686,33 @@ function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing:
 function ReleaseButton({ id }: { id: string }) {
   const release = useStudio((s) => s.release);
   return (
-    <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" title="Takes the overlap apart. Intersect then works on everything drawn before it." onClick={() => release(id)}>
+    <Button
+      variant="outline"
+      className="h-8 w-full text-[13px] max-[899px]:h-10"
+      title="Takes the overlap apart. Intersect then works on everything drawn before it."
+      onClick={() => {
+        release(id);
+        moveLostFocus(`#shape-${id} button`);
+      }}
+    >
       Intersect the whole logo instead
+    </Button>
+  );
+}
+
+function TakeOutButton({ id }: { id: string }) {
+  const takeOut = useStudio((s) => s.takeOut);
+  return (
+    <Button
+      variant="outline"
+      className="h-8 flex-1 text-[13px] max-[899px]:h-10"
+      title="Puts this shape on its own again"
+      onClick={() => {
+        takeOut(id);
+        moveLostFocus(`#shape-${id} button`);
+      }}
+    >
+      Take out of overlap
     </Button>
   );
 }
@@ -594,20 +720,31 @@ function ReleaseButton({ id }: { id: string }) {
 /** What an intersecting shape works on. That cannot be seen from the shape alone. */
 function IntersectNote({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
   if (shape.op !== "intersect") return null;
-  if (isWaiting(drawing.custom, shape)) return <Note>It touches no other shape yet, so it changes nothing. Move it over one.</Note>;
+  if (isWaiting(drawing.custom, shape)) return <Note>It has nothing to work on yet, so it changes nothing. Move it over a shape.</Note>;
   if (!shape.group) return <Note>Keeps only what lies inside it of everything drawn before it.</Note>;
-  return <Note>Keeps only what lies inside it of the shapes in this overlap.</Note>;
+  const block = blockOf(drawing.custom, shape.id);
+  const before = block.slice(0, block.findIndex((s) => s.id === shape.id));
+  if (!before.some((s) => s.op === "add")) return <Note>It comes first in this overlap, so it changes nothing.</Note>;
+  return <Note>Keeps only what lies inside it of the shapes before it in this overlap.</Note>;
 }
 
 function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
   const setOp = useStudio((s) => s.setOp);
   return (
     <div className="space-y-1.5 px-2 pb-2.5">
-      <OpSwitch value={shape.op} onChange={setOp} />
+      <OpSwitch
+        value={shape.op}
+        onChange={(op) => {
+          setOp(op);
+          // In or out of an overlap, the row is built anew somewhere else in the list.
+          moveLostFocus(`#shape-${shape.id} input[type=radio]:checked`);
+        }}
+      />
       <IntersectNote shape={shape} drawing={drawing} />
       {shape.kind === "circle" ? <CircleValues circle={shape} /> : <RectValues rect={shape} />}
       <div className="flex gap-1.5">
         <SnapButton id={shape.id} drawing={drawing} />
+        {canTakeOut(drawing.custom, shape) ? <TakeOutButton id={shape.id} /> : null}
       </div>
       <AddedActions ids={[shape.id]} drawing={drawing} />
     </div>
@@ -752,6 +889,7 @@ function OverlapRow({ shapes, drawing }: { shapes: AddedShape[]; drawing: Drawin
     >
       <div className="space-y-1.5 px-2 pb-2.5">
         <OpSwitch value={op} whole onChange={setOp} />
+        <TogetherValues shapes={shapes} />
         <AddedActions ids={ids} drawing={drawing} whole />
         <ReleaseButton id={ids[0]} />
       </div>
@@ -766,8 +904,9 @@ function TogetherBox({ drawing }: { drawing: Drawing }) {
   const ids = chosen({ selection, also });
   if (ids.length < 2 || chosenGroup(drawing, ids)) return null;
   return (
-    <div className="mb-2 space-y-1 rounded-lg bg-[var(--slate-4)] p-2">
-      <span className="text-[13px] text-[var(--slate-12)]">{ids.length} shapes selected</span>
+    <div className="mb-2 space-y-1.5 rounded-lg bg-[var(--slate-4)] p-2">
+      <span className="block text-[13px] text-[var(--slate-12)]">{ids.length} shapes selected</span>
+      <TogetherValues shapes={drawing.custom.filter((s) => ids.includes(s.id))} />
       <AddedActions ids={ids} drawing={drawing} />
     </div>
   );
@@ -893,7 +1032,7 @@ const Sections = memo(function Sections({ drawing, reveal }: { drawing: Drawing;
   return (
     <aside
       aria-label="Settings"
-      className="flex min-h-0 shrink-0 flex-col border-[var(--slate-6)] bg-[var(--slate-2)] sheet:rounded-t-2xl sheet:border-t beside:w-80 beside:border-l"
+      className="flex min-h-0 shrink-0 flex-col border-[var(--slate-6)] bg-[var(--slate-2)] sheet:rounded-t-2xl sheet:border-t beside:w-[min(20rem,50vw)] beside:border-l"
     >
       <div className="flex shrink-0 gap-1 overflow-x-auto px-2 py-1.5 [scrollbar-width:none] beside:hidden">
         {sections.map(({ id, title }) => (

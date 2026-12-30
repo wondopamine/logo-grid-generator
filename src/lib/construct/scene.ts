@@ -1,9 +1,11 @@
 /** What a drawing looks like: the one description that the canvas, the lists and the exports share. */
 import { addedPath, asCircle, isAdded, isOnLines, ownerOf, rectLabel } from "./added";
 import { combineShapes, type AddedShape } from "./combine";
+import { isWaiting } from "./groups";
 import { buildGuides } from "./guides";
 import { modelBounds } from "./path";
 import { describeProportions, distinctCircles } from "./proportions";
+import { EXACT } from "./scale";
 import type { PipelineRun } from "./pipeline";
 import type { Drawing } from "./store";
 import { ARTBOARD, type CircleShape, type GuideItem, type LogoModel, type ProportionReport, type Pt } from "./types";
@@ -26,7 +28,7 @@ export interface Scene {
    */
   skeleton: LogoModel;
   guides: GuideItem[];
-  /** Shape id -> how its size reads in the current system. Added shapes included. */
+  /** Shape id -> how its size reads in the current system. Added shapes included, and those that others cover. */
   labels: Record<string, string>;
   /** How much of the logo is on the scale. Shapes that are only guides do not count. */
   tally: { circles: Tally; rects: Tally };
@@ -57,7 +59,8 @@ function tallyOf({ options, report }: PipelineRun, skeleton: LogoModel, own: Pro
   const traced = distinctCircles(Object.values(skeleton.shapes).filter((s): s is CircleShape => s.kind === "circle" && !isAdded(s.id)));
   const sized = traced.filter((c) => own.labels[c.id] !== undefined);
   const count = (kind: AddedShape["kind"]): Tally => {
-    const shapes = working.filter((s) => s.kind === kind);
+    // A square is 1 : 1, which is a step of the scale but no golden proportion. It is left out of that count.
+    const shapes = working.filter((s) => s.kind === kind && !(options.proportions.system === "golden" && s.kind === "rect" && Math.abs(s.width - s.height) <= EXACT));
     const fitting = shapes.filter((s) => labels[s.id] !== undefined);
     return { total: shapes.length, sized: fitting.length, placed: fitting.filter((s) => isOnLines(s, options.proportions, report.unit)).length };
   };
@@ -96,7 +99,8 @@ function build(drawing: Drawing): Scene {
   const lines = run.model.layers.some((layer) => layer.mode === "stroke");
   const skeleton = lines ? combineShapes(run.model, custom, { strokes: "centre", groups }) : model;
   const report = skeleton === run.model ? run.report : describeProportions(skeleton, run.options.proportions, run.report.unit || undefined, isAdded);
-  const labels = { ...report.labels, ...addedLabels(run, custom) };
+  // A circle keeps its name when something else covers it.
+  const labels = { ...run.report.labels, ...report.labels, ...addedLabels(run, custom) };
   const working = custom.filter((c) => c.op !== "guide" && (c.group === undefined || groups[c.group] !== "guide"));
   const centre = centreOf(run);
   // Hiding a rectangle hides its sides and corners with it.
@@ -105,7 +109,7 @@ function build(drawing: Drawing): Scene {
     model,
     skeleton,
     labels,
-    tally: tallyOf(run, skeleton, report, working, labels),
+    tally: tallyOf(run, skeleton, report, working.filter((s) => !isWaiting(custom, s)), labels),
     working,
     scaled: run.options.proportions.system !== "none" && run.report.unit > 0,
     centre,

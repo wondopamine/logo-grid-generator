@@ -217,6 +217,15 @@ function inkContrast(depth: Field): number | "empty" | "busy" {
   return valueAt(ink / 2, floor);
 }
 
+/** Widths as shares of the longer side of the photo. Anything as large as MARK and as dark as the ink was drawn, */
+const MARK = 0.016;
+/** and so was a round spot of this width. On a sheet of letter paper that is about 2 mm, more than a grain of dust has. */
+const SPOT = 0.0075;
+/** In pixels. A spot any narrower is mostly blurred edge, and may as well be noise. */
+const LEAST_SPOT = 8;
+/** A round spot fills this much of the square around it. A hair does not. */
+const ROUND = 0.6;
+
 /** Finds the real strokes and returns the box around them; everything else in that box is set to 0. */
 function keepInk(cover: Field): Box | "empty" | "busy" {
   const { width, height, data } = cover;
@@ -232,10 +241,16 @@ function keepInk(cover: Field): Box | "empty" | "busy" {
     return b.x0 <= 1 || b.y0 <= 1 || b.x1 >= width - 2 || b.y1 >= height - 2;
   };
   const inner = strong.reduce((a, area, id) => a + (area && !atEdge(id) ? area : 0), 0);
+  const side = Math.max(width, height);
   // Beside a large filled shape a dot is next to nothing, but still far bigger and darker than dust.
-  const dot = (0.016 * Math.max(width, height)) ** 2;
+  const wasDrawn = (area: number, id: number) => {
+    const { x0, y0, x1, y1 } = blobs.boxes[id];
+    const isRound = area >= ROUND * (Math.max(x1 - x0, y1 - y0) + 1) ** 2;
+    const spot = (Math.PI / 4) * Math.max(LEAST_SPOT, SPOT * side) ** 2;
+    return peak[id] > 0.85 && (area >= (MARK * side) ** 2 || (isRound && area >= spot));
+  };
   const keep = strong.map((area, id) => {
-    if (area < Math.max(8, largest * 0.012) && !(area >= dot && peak[id] > 0.85)) return false;
+    if (area < Math.max(8, largest * 0.012) && !wasDrawn(area, id)) return false;
     // Table edges, fingers and page borders run off the photo; the drawing usually does not.
     return !(atEdge(id) && inner > total * 0.15);
   });

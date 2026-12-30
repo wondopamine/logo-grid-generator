@@ -10,12 +10,14 @@ export interface InkLayer {
   specks?: Specks;
 }
 
-/** Patches of ink too small to become a part. */
+/** What a cover does not show. */
 export interface Specks {
-  /** Pixels such a patch covers at least. Anything smaller may be noise. */
+  /** Pixels that a patch of ink covers at least. Anything smaller may be noise. */
   least: number;
-  /** How many lie outside the cover. */
+  /** How many patches too small to become a part lie outside the cover. */
   beyond: number;
+  /** Thin bands with a colour of their own that no layer has. */
+  strips: number;
 }
 
 export interface FlatInk {
@@ -31,6 +33,20 @@ const MAX_LAYERS = 6;
 /** More distinct fills than this is a picture, not a flat logo. */
 const MAX_FILLS = 10;
 const SAME_COLOR = 30;
+/** Distance between colours. Antialiasing alone does not take a pixel this far from every mix of two fills. */
+const UNEXPLAINED = 60;
+/** Compression breaks a thin band into pieces, between which some of its colour is left. */
+const FAINT = 30;
+/** Pixels it takes to make a thin band. Fewer turn up where three fills meet. */
+const LEAST_STRIP = 20;
+/** Compression takes patches of some size further off, but hardly ever as far as this. */
+const GARBLED = 140;
+/** In compressed artwork a band that is nearer than that has to be as long as the artwork is wide, which garbled patches are not, */
+const LEAST_LENGTH = 1;
+/** and at least this far off, which the edges of saturated colours are not. */
+const BLURRED = 80;
+/** As a share of the artwork's size. A colour that is nowhere wider than this is a line drawn over the others. */
+const NARROW = 0.02;
 
 const hexColor = (c: Color) =>
   "#" +
@@ -66,8 +82,23 @@ export function separateFlat(pixels: Pixels, background: FlatBackground): FlatIn
   const px = cropPixels(pixels, crop);
   const fills = findFills(px, background);
   if (!fills) return null;
-  const mix = explainPixels(px, fills);
-  return { layers: stackLayers(px, fills, mix).map((layer) => ({ ...layer, specks })), crop };
+  const { layers, strips } = drawFills(px, fills, isExact(background));
+  return { layers: layers.map((layer) => ({ ...layer, specks: { ...specks, strips } })), crop };
+}
+
+/** The layers, with those thin bands in a fill of their own that can be drawn, and the number of the others. */
+function drawFills(px: Pixels, fills: Fills, exact: boolean): { layers: InkLayer[]; strips: number } {
+  const plain = explainPixels(px, fills);
+  const strips = findStrips(px, plain, exact);
+  let drawn = strips;
+  while (drawn.length > 0) {
+    const more = addFills(px, fills, drawn);
+    const mix = explainPixels(px, more);
+    const whole = wholeStrips(px, drawn, fills.colors.length, more, mix);
+    if (whole.length === drawn.length) return { layers: stackLayers(px, more, mix), strips: strips.length - drawn.length };
+    drawn = whole;
+  }
+  return { layers: stackLayers(px, fills, plain), strips: strips.length };
 }
 
 /** Pixels it takes to make a separate part. Compression hardly ever leaves this many with the contrast of ink. */
@@ -76,7 +107,7 @@ export const LEAST_PART = 9;
 /** Every pixel is as it was drawn, without compression. */
 const isExact = ({ noise }: FlatBackground) => noise < 10;
 
-function findInk({ width, height, data }: Pixels, background: FlatBackground): { crop: Box; specks: Specks } | null {
+function findInk({ width, height, data }: Pixels, background: FlatBackground): { crop: Box; specks: Omit<Specks, "strips"> } | null {
   const { color, noise } = background;
   const gap = (i: number) => channelGap(data, i * 4, color, 0);
   const blobs = components(width, height, (i) => gap(i) > noise * 2, true);
@@ -123,6 +154,8 @@ interface Fills {
   fill: Uint8Array;
   /** Mean colour per fill number. */
   colors: Color[];
+  /** Fill number of the thin band that a pixel is part of, if any. */
+  band?: Uint8Array;
 }
 
 const EDGE = 255;
@@ -302,13 +335,83 @@ interface Mix {
   a: Uint8Array;
   b: Uint8Array;
   share: Float32Array;
+  /** Squared distance between the pixel and that mix. */
+  error: Float32Array;
 }
 
-function explainPixels({ width, height, data }: Pixels, { fill, colors }: Fills): Mix {
+/** A thin band with a colour of its own. */
+interface Strip {
+  pixels: number[];
+  color: Color;
+}
+
+/**
+ * Bands too thin to have calm pixels, such as an outline of two pixels in a second colour. They
+ * give themselves away because no mix of the fills on either side has their colour. One that
+ * does, like grey between black and white, looks just like a soft edge.
+ */
+function findStrips({ width, height, data }: Pixels, { error }: Mix, exact: boolean): Strip[] {
+  // The outermost row of a picture that was scaled can be half transparent.
+  const isRim = (i: number) => i % width === 0 || i % width === width - 1 || i < width || i >= width * (height - 1);
+  const { labels, areas } = components(width, height, (i) => error[i] > (exact ? UNEXPLAINED : FAINT) ** 2 && !isRim(i), true);
+  const patches = areas.map((): number[] => []);
+  labels.forEach((id, i) => id > 0 && error[i] > UNEXPLAINED ** 2 && patches[id].push(i));
+  return patches
+    .flatMap((pixels): Strip[] => {
+      if (pixels.length < LEAST_STRIP) return [];
+      // Where the least of the surroundings is mixed in.
+      const purest = [...pixels].sort((i, j) => error[j] - error[i]).slice(0, Math.ceil(pixels.length / 4));
+      const middle = purest.length >> 1;
+      const off = Math.sqrt(error[purest[middle]]);
+      const isLong = pixels.length >= LEAST_LENGTH * Math.max(width, height) && off >= BLURRED;
+      if (!exact && !isLong && off < GARBLED) return [];
+      return [{ pixels, color: [0, 1, 2, 3].map((c) => purest.map((i) => data[i * 4 + c]).sort((p, q) => p - q)[middle]) as Color }];
+    })
+    .sort((p, q) => q.pixels.length - p.pixels.length);
+}
+
+/** The fills and those of thin bands, as far as there is room for more colours. */
+function addFills({ data }: Pixels, { fill, colors }: Fills, strips: Strip[]): Fills & { band: Uint8Array } {
+  const more = { fill: fill.slice(), colors: [...colors], band: new Uint8Array(fill.length) };
+  for (const { pixels, color } of strips) {
+    let f = more.colors.findIndex((c, k) => k > 0 && distance2(c, 0, color, 0) < SAME_COLOR ** 2);
+    if (f < 0) {
+      if (more.colors.length > MAX_LAYERS) continue;
+      f = more.colors.push(color) - 1;
+    }
+    for (const i of pixels) {
+      more.band[i] = f;
+      if (distance2(data, i * 4, more.colors[f], 0) < SAME_COLOR ** 2) more.fill[i] = f;
+    }
+  }
+  return more;
+}
+
+/**
+ * Those thin bands whose colour ends up in as many pieces as there are bands of it, where it
+ * covers at least half of a pixel. The others would become rows of dashes.
+ */
+function wholeStrips({ width, height }: Pixels, strips: Strip[], known: number, { band }: Fills & { band: Uint8Array }, { a, b, share }: Mix): Strip[] {
+  const hard = (i: number) => (share[i] >= 0.5 ? a[i] : b[i]);
+  const fillOf = ({ pixels }: Strip) => band[pixels[0]];
+  const isWhole = (f: number) => {
+    // A colour that some calm pixels have as well is drawn in any case.
+    if (f < known) return f > 0;
+    const { areas } = components(width, height, (i) => hard(i) === f, false);
+    const total = areas.reduce((sum, area) => sum + area, 0);
+    const largest = [...areas].sort((p, q) => q - p).slice(0, strips.filter((strip) => fillOf(strip) === f).length);
+    return total > 0 && largest.reduce((sum, area) => sum + area, 0) > 0.9 * total;
+  };
+  const whole = new Map([...new Set(strips.map(fillOf))].map((f) => [f, isWhole(f)]));
+  return strips.filter((strip) => whole.get(fillOf(strip)));
+}
+
+function explainPixels({ width, height, data }: Pixels, { fill, colors, band }: Fills): Mix {
   const n = width * height;
   const a = fill.slice();
   const b = fill.slice();
   const share = new Float32Array(n).fill(1);
+  const error = new Float32Array(n);
   const REACH = 3;
   const local = new Float32Array(colors.length * 4);
   const seen = new Float32Array(colors.length);
@@ -330,6 +433,11 @@ function explainPixels({ width, height, data }: Pixels, { fill, colors }: Fills)
         local.set(data.subarray(j * 4, j * 4 + 4), f * 4);
       }
     }
+    // A thin band need not cover a single pixel in full.
+    if (band?.[i] && seen[band[i]] === Infinity) {
+      seen[band[i]] = 0;
+      local.set(colors[band[i]], band[i] * 4);
+    }
     const near = colors.map((_, f) => f).filter((f) => seen[f] < Infinity);
     if (near.length < 2) {
       colors.forEach((c, f) => {
@@ -349,20 +457,21 @@ function explainPixels({ width, height, data }: Pixels, { fill, colors }: Fills)
           length += span * span;
         }
         const t = Math.min(1, Math.max(0, along / (length || 1)));
-        let error = 0;
-        for (let c = 0; c < 4; c++) error += (data[i * 4 + c] - local[g + c] - t * (local[f + c] - local[g + c])) ** 2;
-        if (error >= best) continue;
-        best = error;
+        let off = 0;
+        for (let c = 0; c < 4; c++) off += (data[i * 4 + c] - local[g + c] - t * (local[f + c] - local[g + c])) ** 2;
+        if (off >= best) continue;
+        best = off;
         a[i] = near[p];
         b[i] = near[q];
         share[i] = t;
       }
     }
+    error[i] = best;
   }
-  return { a, b, share };
+  return { a, b, share, error };
 }
 
-function stackLayers({ width, height }: Pixels, { colors }: Fills, { a, b, share }: Mix): InkLayer[] {
+function stackLayers({ width, height }: Pixels, { colors, band }: Fills, { a, b, share }: Mix): InkLayer[] {
   const n = width * height;
   const hard = (i: number) => (share[i] >= 0.5 ? a[i] : b[i]);
   const k = colors.length;
@@ -375,8 +484,18 @@ function stackLayers({ width, height }: Pixels, { colors }: Fills, { a, b, share
     if (i < n - width) border[f * k + hard(i + width)]++;
   }
 
+  const across = (f: number, g: number) => border[f * k + g] + border[g * k + f];
+  const around = (f: number) => colors.reduce((sum, _, g) => (g === f ? sum : sum + across(f, g)), 0);
+  const bands = new Set(band);
+  const isLine = colors.map((_, f) => {
+    // The other fills have half of the edge of an outline. Lettering that merely touches one has less in common with it.
+    const within = around(f) - across(f, 0);
+    return 2 * area[f] < NARROW * Math.max(width, height) * around(f) && within > (bands.has(f) ? 0 : around(f) / 3);
+  });
+
   // The order that needs the least outline in total is the one that stacks whole shapes:
-  // a plate below its glyph, not a plate with a glyph-shaped hole.
+  // a plate below its glyph, not a plate with a glyph-shaped hole. Only a line along others goes on top:
+  // as a plate it would differ from the shape inside by next to nothing, and be lost when both are evened out.
   let order: number[] = [];
   let least = Infinity;
   const rank = new Array<number>(k).fill(0);
@@ -392,6 +511,7 @@ function stackLayers({ width, height }: Pixels, { colors }: Fills, { a, b, share
       return;
     }
     for (const f of rest) {
+      if (isLine[f] && rest.some((g) => !isLine[g])) continue;
       rank[f] = placed.length + 1;
       visit([...placed, f], rest.filter((g) => g !== f));
     }

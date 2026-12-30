@@ -54,9 +54,10 @@ export interface TraceOptions {
   gapClose: number;
   /**
    * Left/right mirror symmetry. "auto" applies it to near-symmetric sketches and to exactly symmetric artwork.
-   * "on" applies it to anything: what is not nearly symmetric gets its left half copied over to the right.
+   * "on" and "right" apply it to anything: what is not nearly symmetric gets its left half copied over to the
+   * right, or with "right" its right half to the left.
    */
-  mirror: "auto" | "on" | "off";
+  mirror: "auto" | "on" | "right" | "off";
   /** Outline only: user overrides of which enclosed regions are filled. */
   regionFill: Record<string, boolean>;
 }
@@ -87,15 +88,27 @@ export interface TracedRegion {
   area: number;
 }
 
+/** How many things the upload shows that are not in the layers, by what they are. Nothing in it is ever 0. */
+export interface LeftOut {
+  /** Separate parts of clean artwork that are only a few pixels wide. */
+  specks?: number;
+  /** Solid parts of a sketch that hang on to its lines. */
+  solids?: number;
+  /** Outline only: pen lines that enclose nothing, like the vein of a leaf. They can lie inside a shape or stick out of it. */
+  lines?: number;
+  /** Thin bands of another colour along the edge of the logo, or across it. */
+  strips?: number;
+}
+
 export interface TraceResult {
   kind: SourceKind;
   /** What "auto" resolved to for this upload, whether or not it was used. */
   detectedKind: SourceKind;
   /** True for hand-drawn input: later stages use looser tolerances. */
   rough: boolean;
-  /** Painted bottom to top. */
+  /** Painted bottom to top. A line drawing can have a fill layer on top, with the dots and other solid parts in it. */
   layers: TracedLayer[];
-  /** Outline mode only; empty otherwise. */
+  /** Outline mode only; empty otherwise. Solid parts of the drawing are among them. */
   regions: TracedRegion[];
   /** Artwork bounding box in artboard units. */
   bounds: Box;
@@ -105,13 +118,14 @@ export interface TraceResult {
   pixelSize?: number;
   /**
    * `score` is 0..1 mirror overlap about the vertical axis at `x`.
-   * `reflected`: the left half was copied over, where a nearly symmetric drawing only has its halves evened out.
+   * `reflected`: one half was copied over, where a nearly symmetric drawing only has its halves evened out.
+   * `kept` says which one, and is only there when `reflected` is true.
    */
-  mirror: { x: number; score: number; applied: boolean; reflected?: boolean };
+  mirror: { x: number; score: number; applied: boolean; reflected?: boolean; kept?: "left" | "right" };
   /** What the upload shows, wherever `layers` differ from it because they were mirrored. Matched to `layers` by id. */
   source?: TracedLayer[];
-  /** Clean artwork only: small separate parts of the upload that are not in `layers`. Missing means none. */
-  leftOut?: number;
+  /** What of the upload is missing in `layers`, other than for being mirrored. Not there when nothing is. */
+  leftOut?: LeftOut;
 }
 
 /** Thrown with a message that can be shown to the user as is. */

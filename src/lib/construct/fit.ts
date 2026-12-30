@@ -1,8 +1,8 @@
 import { signedArea } from "./contour";
-import { edgePoints, judge, toModel, type Draft } from "./draft";
-import { clamp, dist } from "./geometry";
+import { edgeLength, edgePoints, judge, sampleAt, settle, toModel, type Draft } from "./draft";
+import { clamp, dist, nearestOnShape, resolveJoint, TAU } from "./geometry";
 import { regularize, shareShapes, type Tidiness } from "./regularize";
-import { fitStrand, reflectDraft, type StrandLimits } from "./strand";
+import { fitStrand, reflectDraft, type FittedStrand, type StrandLimits } from "./strand";
 import { ARTWORK_SIZE, type Evidence, type FitOptions, type FitResult, type Shape, type TracedPath, type TraceResult } from "./types";
 
 const DEGREE = Math.PI / 180;
@@ -10,6 +10,20 @@ const DEGREE = Math.PI / 180;
 const USUAL_PIXEL = 1.5;
 /** Paths shorter than this are dust, too small to carry a shape. */
 const DUST = 4;
+/** Curves tighter than this are corners that the pixels have blunted. */
+const ROUNDING = 8;
+/** Nor do they shorten the sharpest corner by more than this. */
+const TIP = 16;
+/** Length of an outline around the whole logo. */
+const AROUND = Math.PI * ARTWORK_SIZE;
+/** The pixels lose what is thinner than this many of them, so a corner may go on once its sides have come that close. */
+const UNSEEN = 1.4;
+/** It may go on by this share of its shorter side: the shorter a side is, the less it tells where the two would meet. */
+const RUN_ON = 1 / 12;
+/** Outlines shorter than this are small parts, like the letters of a tagline: their strokes are thinner than ROUNDING. */
+const SMALL = 270;
+/** Joints further than this off their shapes leave an outline open. */
+const CLOSED = 1e-6;
 /** Points kept per segment for later stages. */
 const EVIDENCE = 40;
 
@@ -51,8 +65,9 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
   const pixel = trace.pixelSize ?? USUAL_PIXEL;
   const blur = 0.14 * pixel;
   const tolerance = Math.max(3.2 * 0.12 ** d * scale, blur);
+  const size = Math.min(1, length / SMALL);
   // Up to the smallest rounding worth keeping, unless the pixels themselves are larger.
-  const grain = Math.max(8, 2 * tolerance, Math.min(2.5 * pixel, 0.025 * length));
+  const grain = Math.max(ROUNDING * size, 2 * tolerance, Math.min(2.5 * pixel, 0.025 * length));
   return {
     tolerance,
     slack: 0.04,
@@ -64,7 +79,7 @@ function limitsFor(trace: TraceResult, detail: number, length: number): StrandLi
     grain,
     bite: clamp(2 * pixel, 2.4, 6),
     blunting: 0.36 * grain,
-    tip: Math.max(16, 1.6 * pixel),
+    tip: Math.max(TIP, 1.6 * pixel),
     step: clamp(length / 1800, 0.6, 1.5),
   };
 }
@@ -107,6 +122,53 @@ function straddles(path: TracedPath, x: number): boolean {
   return left < x && right > x && Math.abs((left + right) / 2 - x) < 0.15 * (right - left);
 }
 
+/** A thin dash passes for a piece of a huge circle, which would then be drawn all the way round. */
+function runsAway({ draft }: FittedStrand, length: number): boolean {
+  const [{ edges, course }] = draft.strands;
+  const shape = draft.shapes[edges[0].shape];
+  return course.closed && edges.length === 1 && shape.kind === "circle" && TAU * shape.r > 2 * length;
+}
+
+/**
+ * Pulls in the corners of a small part that run out in a spike. The sides of a thin stroke are all but parallel,
+ * so the slightest error lets them cross far beyond its end. Shapes as large as the logo have sides long enough to trust.
+ */
+function withoutSpikes(fitted: FittedStrand, length: number, pixel: number): FittedStrand {
+  if (length >= AROUND) return fitted;
+  const { draft } = fitted;
+  const [strand] = draft.strands;
+  const tips = new Map(strand.tips);
+  let spikes = false;
+  strand.joints.forEach((kind, i) => {
+    if (kind !== "corner") return;
+    const sides = [strand.edges[i], strand.edges[(i + 1) % strand.edges.length]];
+    const drawn = sampleAt(strand.course, sides[0].to);
+    const at = resolveJoint(draft.shapes, sides[0], sides[1], { kind, ...drawn });
+    const past = dist(at, drawn);
+    const [p, q] = sides.map(({ shape }) => nearestOnShape(draft.shapes[shape], drawn));
+    const goesOn = dist(p, q) < UNSEEN * pixel ? RUN_ON * Math.min(...sides.map((side) => edgeLength(strand, side))) : 0;
+    const share = Math.max(TIP * (length / AROUND) ** 2, Math.min(goesOn, TIP), 1.6 * pixel) / past;
+    if (share >= 1) return;
+    tips.set(i, { x: drawn.x + (at.x - drawn.x) * share, y: drawn.y + (at.y - drawn.y) * share });
+    spikes = true;
+  });
+  if (!spikes) return fitted;
+  const next = { ...draft, strands: [{ ...strand, tips }] };
+  const judgement = settle(next);
+  return judgement.gap < CLOSED && !judgement.broken[0].some(Boolean) ? { draft: { ...next, shapes: judgement.shapes }, judgement } : fitted;
+}
+
+/** One path as a chain of shapes. A part too small for the Detail asked for is followed closely, not left out. */
+function fitPath(path: TracedPath, id: string, layer: number, trace: TraceResult, detail: number, axis: number | null): FittedStrand | null {
+  const length = lengthOf(path);
+  for (const d of [detail, 1]) {
+    const fitted = fitStrand(path, id, layer, limitsFor(trace, d, length), axis);
+    if (!fitted || runsAway(fitted, length)) continue;
+    return trace.rough ? fitted : withoutSpikes(fitted, length, trace.pixelSize ?? USUAL_PIXEL);
+  }
+  return null;
+}
+
 /** Give a strand's shapes names that are unique in the whole logo. */
 function adopt(whole: Draft, part: Draft, prefix: string) {
   const name = (id: string) => `${prefix}${id}`;
@@ -121,15 +183,14 @@ export function fitTrace(trace: TraceResult, options: FitOptions): FitResult {
   const whole: Draft = { strands: [], shapes: {}, mirrorX, pairs: [], extra: [], level: new Set() };
   trace.layers.forEach((layer, l) => {
     const done = new Set<number>();
+    // A dot says nothing about how thick the lines beside it are.
+    const alone = { ...trace, layers: [layer] };
     layer.paths.forEach((path, i) => {
       if (done.has(i) || path.points.length < 3) return;
-      const length = lengthOf(path);
-      if (!(length > DUST)) return;
+      if (!(lengthOf(path) > DUST)) return;
       done.add(i);
-      const id = `${layer.id}-${i}`;
-      const limits = limitsFor(trace, options.detail, length);
       const own = mirrorX !== null && straddles(path, mirrorX);
-      const fitted = fitStrand(path, id, l, limits, own ? mirrorX : null);
+      const fitted = fitPath(path, `${layer.id}-${i}`, l, alone, options.detail, own ? mirrorX : null);
       if (!fitted) return;
       adopt(whole, fitted.draft, `${l}.${i}.`);
       if (mirrorX === null || own) return;

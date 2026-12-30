@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { combineShapes, type AddedCircle, type AddedOp, type AddedRect, type AddedShape } from "./combine";
+import { addedLoop, combineShapes, type AddedCircle, type AddedOp, type AddedRect, type AddedShape } from "./combine";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist } from "./geometry";
 import { layerPath, modelBounds, sampleLoop } from "./path";
@@ -429,8 +429,17 @@ describe("groups", () => {
   const leaf = (group: string, cx: number, cy = 500) =>
     inGroup(group, circle(`${group}1`, "add", cx - 30, cy, 100), circle(`${group}2`, "intersect", cx + 30, cy, 100));
 
-  /** Whether there is ink at a point, by going through the list there. `holds` tells whether a shape, or its pen line, is on the point. */
-  const inkAfter = (ops: AddedShape[], groups: Record<string, AddedOp>, before: boolean, holds: (o: AddedShape, asLine: boolean) => boolean) => {
+  /**
+   * Whether there is ink at a point, by going through the list there. `holds` tells whether a shape, or its pen line, is on the point.
+   * `drawn` does so for the edge of what an overlap comes to, on a logo that is drawn with a pen.
+   */
+  const inkAfter = (
+    ops: AddedShape[],
+    groups: Record<string, AddedOp>,
+    before: boolean,
+    holds: (o: AddedShape, asLine: boolean) => boolean,
+    drawn?: (run: AddedShape[]) => boolean,
+  ) => {
     let logo = before;
     for (let i = 0, end = 0; i < ops.length; i = end) {
       const { group } = ops[i];
@@ -442,7 +451,7 @@ describe("groups", () => {
         const held = holds(o, o.op === "add" && whole === "add");
         return o.op === "add" ? on || held : on && held === (o.op === "intersect");
       };
-      const own = run.reduce(step, false);
+      const own = drawn && group !== undefined && whole === "add" && run.some((o) => o.op === "intersect") ? drawn(run) : run.reduce(step, false);
       if (group === undefined) logo = run.reduce(step, logo);
       else if (whole === "add") logo = run.filter((o) => o.op === "cut").reduce(step, logo) || own;
       else logo = logo && own === (whole === "intersect");
@@ -549,18 +558,18 @@ describe("groups", () => {
   });
 
   describe("on a line logo", () => {
-    it("adds a leaf drawn with the pen and leaves the lines before it alone", () => {
-      const model = combineShapes(lineS(), leaf("a", 500, 500));
-      const ink = inkOf(model);
-      const before = inkOf(lineS());
-      const pen = inkOf(combineShapes(lineS(), [circle("a1", "add", 470, 500, 100)]));
-      for (let y = 180; y < 840; y += 13) {
-        for (let x = 320; x < 680; x += 13) {
-          const off = Math.hypot(x - 530, y - 500) - 100;
-          if (Math.abs(off) > 1) expect(ink({ x, y }), JSON.stringify({ x, y })).toBe(before({ x, y }) || (pen({ x, y }) && off < 0));
-        }
-      }
-      expect(model.layers).toMatchObject([{ id: "layer-0", color: "#111111", mode: "fill" }]);
+    const [outer, inner] = leaf("a", 500);
+    const both = ["outline", "centre"] as const;
+    const [logo] = lineS().layers[0].loops;
+    const stretches = (model: LogoModel) => model.layers[0].loops.map(({ closed, segments }) => ({ closed, shapes: [...new Set(segments.map((s) => s.shape))].sort() }));
+
+    it.each(both)("draws the whole edge of a leaf with the pen and leaves the lines before it alone (%s)", (strokes) => {
+      const model = combineShapes(lineS(), [outer, inner], { strokes });
+      expect(model.layers).toMatchObject([{ id: "layer-0", color: "#111111", mode: "stroke", strokeWidth: 40 }]);
+      expect(model.layers[0].loops[0]).toEqual(logo);
+      expect(stretches(model).slice(1)).toEqual([{ closed: true, shapes: ["a1", "a2"] }]);
+      expect(model.layers[0].loops[1].joints.map(({ kind, x, y }) => [kind, x, Math.round(y)]).sort()).toEqual([["corner", 500, 405], ["corner", 500, 595]]);
+      expect(Object.keys(model.shapes)).toEqual(["upper", "lower", "a1", "a2"]);
     });
 
     it("stays a pen line when the intersect takes nothing away", () => {
@@ -568,12 +577,65 @@ describe("groups", () => {
       expect(model).toEqual(combineShapes(lineS(), [circle("dot", "add", 500, 500, 60)]));
     });
 
-    it("trims only the middle lines of the group", () => {
-      const model = combineShapes(lineS(), leaf("a", 500, 500), { strokes: "centre" });
-      expect(model.layers[0]).toMatchObject({ mode: "stroke", strokeWidth: 40 });
-      const [first, ...rest] = model.layers[0].loops;
-      expect(first).toEqual(lineS().layers[0].loops[0]);
-      expect(rest.map((l) => ({ closed: l.closed, shapes: l.segments.map((s) => s.shape) }))).toEqual([{ closed: false, shapes: ["a1"] }]);
+    it("draws with the pen as well when the drawing has dots above its lines", () => {
+      const dot = combineShapes(EMPTY, [circle("dot", "add", 200, 200, 20)]);
+      const dotted = (line: LogoModel): LogoModel => ({ ...line, shapes: { ...line.shapes, ...dot.shapes }, layers: [...line.layers, { ...dot.layers[0], id: "layer-1" }] });
+      const lists = [[circle("c", "add", 500, 500, 90)], [circle("c", "add", 500, 500, 90), circle("h", "cut", 590, 500, 30)], [outer, inner], [circle("c", "add", 500, 500, 90), outer, inner]];
+      for (const strokes of both) {
+        for (const list of lists) {
+          const { layers } = combineShapes(dotted(lineS()), list, { strokes });
+          expect(layers).toEqual([...combineShapes(lineS(), list, { strokes }).layers, { ...dot.layers[0], id: "layer-1" }]);
+        }
+      }
+    });
+
+    it("draws a rectangle in common from its own sides", () => {
+      const model = combineShapes(lineS(), inGroup("a", rect("r", "add", 500, 500, 200, 100), rect("s", "intersect", 560, 500, 200, 300)));
+      expect(stretches(model).slice(1)).toEqual([{ closed: true, shapes: ["r:bottom", "r:right", "r:top", "s:left"] }]);
+    });
+
+    it("draws nothing for a group whose shapes have nothing in common", () => {
+      for (const strokes of both) {
+        expect(combineShapes(lineS(), inGroup("a", circle("x", "add", 300, 500, 50), circle("y", "intersect", 700, 500, 50)), { strokes })).toEqual(lineS());
+        expect(combineShapes(lineS(), inGroup("a", inner), { strokes })).toEqual(lineS());
+      }
+    });
+
+    it("the cuts of a group shape its area and go through the logo before it", () => {
+      const hole = circle("h", "cut", 500, 500, 30);
+      const group = inGroup("a", outer, hole, inner);
+      const trimmed = combineShapes(lineS(), group, { strokes: "centre" });
+      const alone = combineShapes(lineS(), [hole], { strokes: "centre" });
+      expect(trimmed.layers[0]).toMatchObject({ mode: "stroke", strokeWidth: 40 });
+      expect(trimmed.layers[0].loops.slice(0, 2)).toEqual(alone.layers[0].loops);
+      expect(stretches(trimmed).slice(2)).toEqual([{ closed: true, shapes: ["a1", "a2"] }, { closed: true, shapes: ["h"] }]);
+      // The hole is taken out of the logo first, then its own edge is drawn over it with the pen.
+      const ink = inkOf(combineShapes(lineS(), group));
+      expect([0, 5, 15, 45, 55].map((x) => ink({ x: 500 + x, y: 500 }))).toEqual([false, false, true, true, true]);
+    });
+
+    it("counts what comes after the last intersect to the area as well", () => {
+      const more = inGroup("a", circle("m", "add", 580, 500, 60));
+      const model = combineShapes(lineS(), [outer, inner, ...more], { strokes: "centre" });
+      expect(stretches(model).slice(1)).toEqual([{ closed: true, shapes: ["a1", "a2", "m"] }]);
+      const cut = combineShapes(lineS(), [outer, inner, ...inGroup("a", circle("n", "cut", 580, 500, 60))], { strokes: "centre" });
+      expect(stretches(cut).at(-1)).toEqual({ closed: true, shapes: ["a1", "a2", "n"] });
+    });
+
+    it("goes on with the pen where the lines have become an area", () => {
+      const model = combineShapes(lineS(), [circle("c", "cut", 600, 300, 60), outer, inner]);
+      expect(model.layers[0]).toMatchObject({ mode: "fill", strokeWidth: 0 });
+      const ink = inkOf(model);
+      const across = [75, 85, 115, 125].map((r) => ({ x: 470 + r * Math.cos(Math.PI / 6), y: 500 + r / 2 }));
+      expect(across.map(ink)).toEqual([false, true, true, false]);
+    });
+
+    it("can be cut and drawn again like any other line, with no two loops of the same name", () => {
+      const two = inGroup("a", rect("r", "add", 500, 500, 400, 40), circle("k", "cut", 500, 500, 80), rect("s", "intersect", 500, 500, 300, 100));
+      const model = combineShapes(lineS(), [...two, circle("last", "cut", 500, 520, 170), circle("p", "add", 500, 800, 20)], { strokes: "centre" });
+      const ids = model.layers[0].loops.map((l) => l.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids.length).toBeGreaterThan(2);
     });
 
     it("a group that cuts removes its area, not a pen line", () => {
@@ -584,6 +646,21 @@ describe("groups", () => {
       expect(ink({ x: 500, y: 500 })).toBe(false);
       expect([{ x: 640, y: 350 }, { x: 360, y: 650 }].map(ink)).toEqual([true, true]);
     });
+
+    /** Points along the edge of the area that a group comes to: those of its outlines with ink on one side only. */
+    const edgeOf = (run: AddedShape[]): Pt[] => {
+      const inside = (p: Pt) => run.reduce((on, o) => (o.op === "add" ? on || depth(o, p) < 0 : on && depth(o, p) < 0 === (o.op === "intersect")), false);
+      return run.flatMap((o) => {
+        const { shapes, loop } = addedLoop(o);
+        const points = sampleLoop({ ...EMPTY, shapes: Object.fromEntries(shapes.map((s) => [s.id, s])) }, loop, 0.5);
+        return points.filter((p, i) => {
+          const q = points[(i + 1) % points.length];
+          const [x, y, length] = [(p.x + q.x) / 2, (p.y + q.y) / 2, dist(p, q)];
+          const [nx, ny] = [((q.y - p.y) / length) * 0.01, ((p.x - q.x) / length) * 0.01];
+          return inside({ x: x + nx, y: y + ny }) !== inside({ x: x - nx, y: y - ny });
+        });
+      });
+    };
 
     it("matches point-by-point logic for any groups", () => {
       const random = seeded(29);
@@ -596,13 +673,17 @@ describe("groups", () => {
         }
         const groups: Record<string, AddedOp> = { a: oneOf(random, ["add", "add", "cut", "intersect"]) };
         const ink = inkOf(combineShapes(lineS(), ops, { ...outline, groups }));
+        const overlaps = ["a", "b"].map((group) => ops.filter((o) => o.group === group)).map((run) => ({ run, rim: edgeOf(run) }));
         for (let k = 0; k < 40; k++) {
           const q = oneOf(random, [...ops.flatMap(spots), ...rim]);
           const p = { x: q.x + random() * 60 - 30, y: q.y + random() * 60 - 30 };
           const base = distanceTo(rim, false, p);
+          const edges = overlaps.map(({ rim: points }) => points.reduce((least, r) => Math.min(least, dist(r, p)), Infinity));
+          if (edges.some((off) => Math.abs(off - 20) < 0.3)) continue;
           if (Math.abs(base - 20) < 0.2 || ops.some((o) => Math.abs(depth(o, p)) < 0.2 || Math.abs(Math.abs(depth(o, p)) - 20) < 0.2)) continue;
           // Outside a corner `depth` rounds like the pen does; inside it is the distance to the nearest side.
-          const expected = inkAfter(ops, groups, base < 20, (o, asLine) => (asLine ? Math.abs(depth(o, p)) < 20 : depth(o, p) < 0));
+          const holds = (o: AddedShape, asLine: boolean) => (asLine ? Math.abs(depth(o, p)) < 20 : depth(o, p) < 0);
+          const expected = inkAfter(ops, groups, base < 20, holds, ([first]) => edges[overlaps.findIndex(({ run }) => run.includes(first))] < 20);
           expect(ink(p), `trial ${trial}: ${JSON.stringify({ p, groups, ops })}`).toBe(expected);
         }
       }

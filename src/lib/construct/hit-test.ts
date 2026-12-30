@@ -3,7 +3,7 @@ import { arcSpan, dist, distanceToShape, nearestOnShape, segmentEnds } from "./g
 import { toLocal } from "./added";
 import type { AddedRect } from "./combine";
 import { loopPath, shapeLengths } from "./path";
-import type { CircleShape, GuideItem, LogoModel, Pt } from "./types";
+import type { CircleShape, GuideItem, LogoModel, Pt, Shape } from "./types";
 
 export type HitPart = "center" | "rim" | "line";
 
@@ -64,6 +64,30 @@ export function hitShapes(p: Pt, model: LogoModel, guides: GuideItem[], extra: C
 
 /** Whether `id` draws the logo's outline at `p`, and not only the construction around it. */
 export const drawsAt = (model: LogoModel, id: string, p: Pt): boolean => (outlineDistances(model, p).get(id) ?? Infinity) < ON_OUTLINE;
+
+/** Artboard units. Snapping is exact, so this only allows for rounding. */
+const TOUCHES = 0.01;
+
+/** Where two shapes touch without crossing, or null. */
+function touchPoint(a: Shape, b: Shape): Pt | null {
+  if (a.kind === "line") return b.kind === "line" ? null : touchPoint(b, a);
+  const middle = { x: a.cx, y: a.cy };
+  if (b.kind === "line") return Math.abs(distanceToShape(b, middle) - a.r) < TOUCHES ? nearestOnShape(b, middle) : null;
+  const apart = dist(middle, { x: b.cx, y: b.cy });
+  if (apart < TOUCHES || Math.min(Math.abs(apart - a.r - b.r), Math.abs(apart - Math.abs(a.r - b.r))) > TOUCHES) return null;
+  const [large, small] = a.r >= b.r ? [a, b] : [b, a];
+  // Seen from the middle of the larger one, the smaller one lies that way whether it is inside or outside.
+  return nearestOnShape(large, { x: small.cx, y: small.cy });
+}
+
+/** Whether these shapes touch where both of them are an edge of the logo, and not only as construction. */
+export const touchInLogo = (model: LogoModel, one: Shape[], other: Shape[]): boolean =>
+  one.some((a) =>
+    other.some((b) => {
+      const at = touchPoint(a, b);
+      return at !== null && drawsAt(model, a.id, at) && drawsAt(model, b.id, at);
+    }),
+  );
 
 /** SVG path of every stretch of outline that `id` draws. */
 export function shapeOutline(model: LogoModel, id: string): string {

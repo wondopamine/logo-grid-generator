@@ -1,6 +1,6 @@
 /** Left-right mirror symmetry: finding the axis, judging it, and making it exact. */
-import { pathLength } from "./contour";
-import { makeField, sampleField, type Field } from "./raster";
+import { pathLength, traceContours } from "./contour";
+import { components, makeField, sampleField, type Field } from "./raster";
 import type { Pt, TracedPath } from "./types";
 
 export interface MirrorAxis {
@@ -12,6 +12,20 @@ export interface MirrorAxis {
 
 /** The axis lies at this x, in pixel coordinates. */
 export const axisX = (axis: MirrorAxis) => (axis.sum + 1) / 2;
+
+/** The half of a drawing that is kept when it is folded. The other one becomes its mirror image. */
+export type Half = "left" | "right";
+
+/** Everything below keeps the left half. The right one is the left one of the field seen in a mirror. */
+function flipField({ width, height, data }: Field): Field {
+  const out = makeField(width, height);
+  for (let y = 0, i = 0; y < height; y++) {
+    for (let x = 0; x < width; x++, i++) out.data[i] = data[y * width + width - 1 - x];
+  }
+  return out;
+}
+
+const flipAxis = (axis: MirrorAxis, width: number): MirrorAxis => ({ ...axis, sum: 2 * (width - 1) - axis.sum });
 
 interface Extent {
   x0: number;
@@ -108,7 +122,11 @@ function slivers({ width, data }: Field, level: number, { x0, y0, x1, y1 }: Exte
  * clearly the axis of its body, as with a cup whose handle sticks out on one side. A little
  * to the side of that if it saves a sliver. `layers` are the parts of `whole` by colour.
  */
-export function foldAxis(whole: Field, layers: Field[], level: number, best: MirrorAxis): MirrorAxis {
+export function foldAxis(whole: Field, layers: Field[], level: number, best: MirrorAxis, kept: Half): MirrorAxis {
+  if (kept === "right") {
+    const { width } = whole;
+    return flipAxis(foldAxis(flipField(whole), layers.map(flipField), level, flipAxis(best, width), "left"), width);
+  }
   const extent = extentOf(whole, level);
   if (!extent) return best;
   const { x0, x1 } = extent;
@@ -212,8 +230,78 @@ export function symmetrize(distance: Field, axis: MirrorAxis): Field {
   return out;
 }
 
+/** Two parts are no pair when one has more than this many times the area of the other. No hand draws two eyes that unequal. */
+const PARTNER_AREA = 2;
+/** Pixels around a part in which its distances are needed to find its edge. */
+const RIM = 4;
+
+/**
+ * Does for small separate parts what `symmetrize` does for a large shape. A hand puts two eyes
+ * further off than they are wide, and averaged in place they would vanish. So each part is
+ * averaged with its partner first and then put halfway between the two. `distance` is positive
+ * in the parts. Null when one has no partner within `reach`: this drawing is not symmetric.
+ */
+export function pairParts(distance: Field, axis: MirrorAxis, reach: number): Field | null {
+  const { width, height, data } = distance;
+  const { labels, areas, boxes } = components(width, height, (i) => data[i] > 0, true);
+  const middles = areas.map(() => ({ x: 0, y: 0 }));
+  labels.forEach((id, i) => {
+    if (id === 0) return;
+    middles[id].x += ((i % width) + 0.5) / areas[id];
+    middles[id].y += (Math.floor(i / width) + 0.5) / areas[id];
+  });
+  const mirrored = (p: Pt): Pt => ({ x: axis.sum + 1 - p.x, y: p.y });
+  const apart = (a: number, b: number) => Math.hypot(mirrored(middles[a]).x - middles[b].x, middles[a].y - middles[b].y);
+  const ids = areas.map((_, id) => id).filter((id) => id > 0);
+  const partners = areas.map((_, id) => ids.reduce((best, other) => (apart(id, other) < apart(id, best) ? other : best), id));
+  const suits = (id: number) =>
+    partners[partners[id]] === id && apart(id, partners[id]) <= reach && areas[id] <= PARTNER_AREA * areas[partners[id]] && areas[partners[id]] <= PARTNER_AREA * areas[id];
+  if (!ids.every(suits)) return null;
+
+  const out = makeField(width, height);
+  out.data.fill(-width - height);
+  for (const id of ids) {
+    const [own, other] = [middles[id], middles[partners[id]]];
+    const middle = { x: (own.x + mirrored(other).x) / 2, y: (own.y + other.y) / 2 };
+    const size = [id, partners[id]].map((k) => boxes[k]);
+    const w = Math.max(...size.map((b) => b.x1 - b.x0)) + RIM;
+    const h = Math.max(...size.map((b) => b.y1 - b.y0)) + RIM;
+    for (let y = Math.max(0, Math.floor(middle.y - h)); y <= Math.min(height - 1, middle.y + h); y++) {
+      for (let x = Math.max(0, Math.floor(middle.x - w)); x <= Math.min(width - 1, middle.x + w); x++) {
+        const [dx, dy] = [x + 0.5 - middle.x, y + 0.5 - middle.y];
+        const v = (sampleField(distance, own.x + dx, own.y + dy) + sampleField(distance, other.x - dx, other.y + dy)) / 2;
+        out.data[y * width + x] = Math.max(out.data[y * width + x], v);
+      }
+    }
+  }
+  return out;
+}
+
+/** Outlines of one half of a field and its mirror image. */
+export function foldedContours(field: Field, level: number, axis: MirrorAxis, kept: Half): Pt[][] {
+  if (kept === "left") return traceContours(reflectField(field, axis), level);
+  const flipped = flipAxis(axis, field.width);
+  // What was folded is its own mirror image, so all that is left to do is to move it back.
+  const back = axisX(axis) - axisX(flipped);
+  return traceContours(reflectField(flipField(field), flipped), level).map((loop) => loop.map((p) => ({ x: p.x + back, y: p.y })));
+}
+
+/** With less than this share of it in the half that is kept, a part belongs to the other one. */
+const REMNANT = 0.25;
+
+/** The same for small separate parts, given as coverage. None of them leaves just its rim behind. */
+export function foldedParts(cover: Field, axis: MirrorAxis, kept: Half): Pt[][] {
+  const { labels, areas } = components(cover.width, cover.height, (i) => cover.data[i] > 0, true);
+  const share = new Float64Array(areas.length);
+  labels.forEach((id, i) => {
+    if (((i % cover.width) + 0.5 < axisX(axis)) === (kept === "left")) share[id] += 1 / areas[id];
+  });
+  const data = cover.data.map((v, i) => (share[labels[i]] < REMNANT ? 0 : v));
+  return foldedContours({ ...cover, data }, 0.5, axis, kept);
+}
+
 /** The left half of a field and its mirror image. */
-export function reflectField({ width, height, data }: Field, axis: MirrorAxis): Field {
+function reflectField({ width, height, data }: Field, axis: MirrorAxis): Field {
   const out = makeField(axis.sum + 1, height);
   for (let y = 0, i = 0; y < height; y++) {
     for (let x = 0; x < out.width; x++, i++) out.data[i] = data[y * width + Math.min(x, axis.sum - x)];
@@ -221,9 +309,11 @@ export function reflectField({ width, height, data }: Field, axis: MirrorAxis): 
   return out;
 }
 
-/** The part of some lines left of `x` and its mirror image, joined where a line runs through the axis. Ends shorter than `least` are dropped. */
-export function reflectLines(paths: TracedPath[], x: number, least: number): TracedPath[] {
+/** The part of some lines on one side of `x` and its mirror image, joined where a line runs through the axis. Ends shorter than `least` are dropped. */
+export function reflectLines(paths: TracedPath[], x: number, least: number, kept: Half): TracedPath[] {
   const mirrored = (points: Pt[]) => points.map((p) => ({ x: 2 * x - p.x, y: p.y })).reverse();
+  // The mirror image has the right half on its left, and a folded drawing looks the same in a mirror.
+  if (kept === "right") return reflectLines(paths.map((path) => ({ ...path, points: mirrored(path.points) })), x, least, "left");
   return paths.flatMap(({ points, closed }) =>
     leftPieces(points, closed, x).flatMap((piece): TracedPath[] => {
       if (pathLength(piece.points, piece.closed) < least) return [];

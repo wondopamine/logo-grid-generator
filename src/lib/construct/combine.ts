@@ -924,12 +924,16 @@ function runsOf(added: readonly AddedShape[]): AddedShape[][] {
 
 /**
  * The finished logo: `model` with every added shape applied in order.
- * Adding goes into the topmost layer; cutting and intersecting go through all of them.
+ * Adding goes into the topmost layer, or into the lines when there are any: the dots of a line
+ * drawing lie above them. Cutting and intersecting go through all layers.
  *
  * A group works on an area of its own, which starts empty, and that area is then
  * added to the logo, cut out of it or intersected with it. The cuts of a group
  * that is added also go through what was there before, so that grouping shapes
  * changes nothing by itself; only an intersect stays inside.
+ *
+ * On a logo drawn with a pen, a single shape that is added is a line along its
+ * outline. So is a group with an intersect: a line along the edge of its area.
  */
 export function combineShapes(
   model: LogoModel,
@@ -951,15 +955,24 @@ export function combineShapes(
     area: () => areaOf(model.shapes, layer),
     redrawn: false,
   });
+  const hostIn = (works: Work[]): Work | undefined => works.findLast(({ pen }) => pen > 0) ?? works.at(-1);
   const through = (works: Work[], tool: (work: Work) => Tool, op: AreaOp): Work[] => {
     if (op !== "add") return works.map((work) => apply(work, tool(work), op, shapes, strokes));
-    const top = works[works.length - 1] ?? start({ id: "layer-0", color: NEW_LAYER_COLOR, mode: "fill", strokeWidth: 0, loops: [] });
-    return [...works.slice(0, -1), apply(top, tool(top), op, shapes, strokes)];
+    const host = hostIn(works) ?? start({ id: "layer-0", color: NEW_LAYER_COLOR, mode: "fill", strokeWidth: 0, loops: [] });
+    const done = apply(host, tool(host), op, shapes, strokes);
+    return works.length === 0 ? [done] : works.map((work) => (work === host ? done : work));
   };
   const put = (works: Work[], item: AddedShape): Work[] => {
     const op = item.op as AreaOp;
     for (const s of addedLoop(item).shapes) shapes[s.id] = s;
     return through(works, ({ pen, layer }) => toolOf(item, op === "add" ? pen : 0, layer.id), op);
+  };
+
+  /** The edge of an area as something to draw with a pen, like the outline of a single shape. */
+  const penned = (id: string, outline: Outline, pen: number, layer: string): Tool => {
+    for (const e of outline.flat()) shapes[e.id] = e.shape;
+    const lines = outline.map((edges, i) => toLoop(i === 0 ? id : `${id}#${i}`, edges));
+    return { lines, area: () => strokeOutline(shapes, lines, pen, layer) };
   };
 
   let works = model.layers.map(start);
@@ -970,13 +983,14 @@ export function combineShapes(
       works = through(works, () => ({ area: () => (own ? own.area() : []) }), op as AreaOp);
       continue;
     }
-    // Only what comes before the last intersect has to be kept apart from the logo.
-    const apart = group === undefined ? [] : items.slice(0, items.findLastIndex((item) => item.op === "intersect") + 1);
+    const last = group === undefined ? -1 : items.findLastIndex((item) => item.op === "intersect");
+    const pen = hostIn(works)?.pen ?? 0;
+    // Only what comes before the last intersect has to be kept apart from the logo. A pen draws around all of it together.
+    const apart = pen > 0 && last >= 0 ? items : items.slice(0, last + 1);
     if (apart.length > 0) {
-      const top = works[works.length - 1];
-      const [own] = apart.reduce(put, top ? [{ ...top, layer: { ...top.layer, loops: [] }, area: () => [], redrawn: false }] : []);
+      const [own] = apart.reduce(put, []);
       works = apart.filter((item) => item.op === "cut").reduce(put, works);
-      if (own) works = through(works, () => ({ lines: isStroke(own) ? own.layer.loops : undefined, area: own.area }), "add");
+      if (own) works = through(works, ({ layer }) => (pen > 0 ? penned(items[0].id, own.area() ?? [], pen, layer.id) : { area: own.area }), "add");
     }
     works = items.slice(apart.length).reduce(put, works);
   }

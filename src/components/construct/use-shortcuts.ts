@@ -4,7 +4,7 @@ import { useEffect } from "react";
 
 import { chosen, findAdded, findCircle, useStudio, type Tool } from "@/lib/construct/store";
 
-import { moveLostFocus } from "./keyboard";
+import { isTaken, moveLostFocus } from "./keyboard";
 
 const ARROWS: Record<string, [number, number]> = {
   ArrowLeft: [-1, 0],
@@ -72,7 +72,7 @@ export function useShortcuts() {
         event.preventDefault();
         return;
       }
-      if (event.defaultPrevented || event.altKey || target.closest?.('[role="menu"]')) return;
+      if (isTaken(event) || event.altKey || target.closest?.('[role="menu"]')) return;
       if (target instanceof HTMLInputElement && VALUE_KEYS.has(event.key)) return;
       if (event.key === "Escape") {
         if (tool !== "select") setTool("select");

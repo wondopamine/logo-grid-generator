@@ -1,32 +1,38 @@
 "use client";
 
-import { Circle, Copy, Eye, FlipHorizontal2, Image as ImageIcon, Magnet, Maximize, Minus, MousePointer2, PaintBucket, Pencil, Plus, Square, Trash2, X } from "lucide-react";
+import { Circle, Copy, Eye, FlipHorizontal2, Image as ImageIcon, Magnet, Maximize, Minus, MousePointer2, PaintBucket, Pencil, Plus, Square, SquaresIntersect, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { clamp } from "@/lib/construct/geometry";
 import { sceneOf, type Scene } from "@/lib/construct/scene";
-import { ownerOf } from "@/lib/construct/added";
-import { drawsAt } from "@/lib/construct/hit-test";
-import type { SnapHint, SnapKind } from "@/lib/construct/snap";
+import { isUpright, ownerOf } from "@/lib/construct/added";
+import { addedLoop } from "@/lib/construct/combine";
+import { blockOf, overlapKind } from "@/lib/construct/groups";
+import { touchInLogo } from "@/lib/construct/hit-test";
+import type { SnapKind } from "@/lib/construct/snap";
 import { chosen, chosenGroup, findAdded, findCircle, isBlank, isOnAxis, useStudio, type Drawing, type DrawTool, type Tool } from "@/lib/construct/store";
 import { accentOf, contrast, themeOf } from "@/lib/construct/themes";
-import type { CircleShape, LineShape, Pt, Shape } from "@/lib/construct/types";
+import type { LineShape, Pt, Shape } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
-import { OpSwitch, Range } from "./controls";
+import { OpSwitch, OVERLAP_WORDS, Range } from "./controls";
 import { CircleHandles, CropMarks, GuideLayer, LogoLayers, RectHandles, RegionLayer, ShapeHighlight, SnapLayer, StartMark } from "./drawing-layers";
-import { focusIsByKeyboard } from "./keyboard";
+import { focusIsByKeyboard, isTaken } from "./keyboard";
 import { placedShape, useCanvasPointer, type DragInfo } from "./use-canvas-pointer";
 import { deleteShapes } from "./use-shortcuts";
 import { actualSize, fitView, viewBox, zoomAt, type Size, type View } from "./view";
 
 const ZOOM_STEP = 1.25;
 const INFO_MS = 5000;
+/** How much of a solid logo goes while the upload beneath it is shown in full. */
+const GIVES_WAY = 0.7;
 
 /** Floating controls keep their own dark surface so they read on every theme. */
 const FLOAT =
   "pointer-events-auto flex items-center gap-0.5 rounded-xl border border-[var(--slate-6)] bg-[var(--slate-2)]/95 p-1 text-[var(--slate-12)] shadow-[0_4px_16px_rgba(0,0,0,.28)]";
+/** On the narrowest canvas a bar goes on in a second line. */
+const WRAP = "max-w-full flex-wrap";
 const FLOAT_BUTTON = "h-8 gap-1.5 px-2.5 text-[13px] text-[var(--slate-12)] hover:bg-[var(--slate-4)] max-[899px]:h-10 max-[899px]:min-w-10";
 
 function useSize() {
@@ -105,26 +111,33 @@ const SNAP_WORDS: Record<Exclude<SnapKind, "scale" | "ratio" | "grid">, string> 
   "through-center": "Through the centre",
 };
 
-/** Where two circles that touch have their common point. */
-function contact(a: CircleShape, b: CircleShape): Pt {
-  const [large, small] = a.r >= b.r ? [a, b] : [b, a];
-  // Seen from the middle of the larger one, the smaller one lies that way whether it is inside or outside.
-  const [dx, dy] = [small.cx - large.cx, small.cy - large.cy];
-  const share = large.r / (Math.hypot(dx, dy) || 1);
-  return { x: large.cx + dx * share, y: large.cy + dy * share };
+/** The circles and lines that `id` stands for: a shape of the upload, an added shape with all its sides, or one side of it. */
+function partsOf(drawing: Drawing, id: string): Shape[] {
+  const added = findAdded(drawing, ownerOf(id));
+  if (!added) return drawing.run.model.shapes[id] ? [drawing.run.model.shapes[id]] : [];
+  const { shapes } = addedLoop(added);
+  return id === added.id ? shapes : shapes.filter((s) => s.id === id);
+}
+
+/** Whether a shape is only there for reference, by itself or with its overlap. */
+function isGuide({ custom, groups }: Drawing, id: string): boolean {
+  const [{ group } = {}] = blockOf(custom, id);
+  return custom.some((s) => s.id === id && s.op === "guide") || (group !== undefined && groups[group] === "guide");
 }
 
 /** At most two relations fit beside the pointer; the rest is drawn as lines. The scale has its own label. */
-function snapWords(hints: SnapHint[], circle: CircleShape | null, scene: Scene): string {
+function snapWords({ hints, id, part }: DragInfo, drawing: Drawing, scene: Scene): string {
   const lines = new Set(hints.flatMap(({ axis }) => axis ?? []));
+  const added = findAdded(drawing, id);
+  // The sides of a turned rectangle are not on the grid, wherever its middle is. Neither is a circle of any size.
+  const middle = (part === "center" && added?.kind !== "rect") || (added?.kind === "rect" && !isUpright(added));
   const words = hints.flatMap(({ kind, ratio, shapeId }) => {
     if (kind === "scale") return [];
     if (kind === "ratio") return [ratio === 1 ? "Square" : "Golden rectangle"];
-    if (kind === "grid") return [lines.size > 1 ? "On the grid" : "On a grid line"];
-    const other = shapeId ? scene.skeleton.shapes[shapeId] : undefined;
-    // A circle that was cut into is still drawn whole. Where it is only drawn, nothing touches in the logo.
-    if (kind === "tangent" && circle && other?.kind === "circle" && !drawsAt(scene.skeleton, other.id, contact(circle, other))) return ["Touching its circle, not the logo"];
-    return [SNAP_WORDS[kind]];
+    if (kind === "grid") return [`${middle ? "Centre on" : "On"} ${lines.size > 1 ? "the grid" : "a grid line"}`];
+    // Shapes that were cut into are still drawn whole. Where they are only drawn, nothing touches in the logo.
+    const drawn = kind !== "tangent" || !shapeId || isGuide(drawing, id) || isGuide(drawing, ownerOf(shapeId)) || touchInLogo(scene.skeleton, partsOf(drawing, id), partsOf(drawing, shapeId));
+    return [drawn ? SNAP_WORDS[kind] : "Guides touch, not the logo"];
   });
   return [...new Set(words)].slice(0, 2).join(", ");
 }
@@ -144,7 +157,7 @@ function PointerLabel({ drag, scene, drawing, size }: { drag: DragInfo; scene: S
   else if (position) text = `X ${position.cx.toFixed(0)}  Y ${position.cy.toFixed(0)}`;
   const line = drawing.run.model.shapes[drag.id];
   if (line?.kind === "line") text = linePosition(line);
-  const words = isOnAxis(drawing, drag.id) && drag.part === "center" ? "Mirror keeps it on the centre line" : snapWords(drag.hints, circle, scene);
+  const words = isOnAxis(drawing, drag.id) && drag.part === "center" ? "Mirror keeps it on the centre line" : snapWords(drag, drawing, scene);
   const onScale = drag.hints.some((h) => h.kind === "scale" || h.kind === "ratio");
   const flip = drag.at.x > size.width - 260;
   return (
@@ -303,9 +316,12 @@ const DRAW_HINTS: Record<DrawTool, string> = {
 };
 
 /** What can be done with shapes the user added, one or several. */
-function ShapeActions({ ids, name }: { ids: string[]; name: string }) {
+function ShapeActions({ ids, name, drawing }: { ids: string[]; name: string; drawing: Drawing }) {
   const duplicate = useStudio((s) => s.duplicate);
+  const overlap = useStudio((s) => s.overlap);
+  const kind = overlapKind(drawing.custom, ids);
   const actions = [
+    ...(kind ? [{ ...OVERLAP_WORDS[kind], icon: <SquaresIntersect />, run: () => overlap(ids), always: true }] : []),
     { label: "Duplicate", title: "Duplicate (Ctrl+D)", icon: <Copy />, run: () => duplicate(ids) },
     { label: "Mirrored copy", title: "Copy to the other side of the centre line", icon: <FlipHorizontal2 />, run: () => duplicate(ids, true) },
     { label: `Delete ${name}`, title: "Delete (Del)", icon: <Trash2 />, run: () => deleteShapes(ids), always: true },
@@ -352,10 +368,10 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
     const ids = chosen({ selection, also });
     const group = chosenGroup(drawing, ids);
     return (
-      <div className={cn(FLOAT, group ? "pl-3.5 @max-[479px]:pl-1" : "pl-3.5")}>
+      <div className={cn(FLOAT, WRAP, group ? "pl-3.5 @max-[479px]:pl-1" : "pl-3.5")}>
         <span className={cn("mr-2 text-[13px] whitespace-nowrap", group && "@max-[479px]:sr-only")}>{group ? "Overlap" : `${ids.length} shapes`}</span>
         {group ? <OpSwitch value={drawing.groups[group] ?? "add"} whole onChange={setOp} /> : null}
-        <ShapeActions ids={ids} name={group ? "overlap" : "shapes"} />
+        <ShapeActions ids={ids} name={group ? "overlap" : "shapes"} drawing={drawing} />
       </div>
     );
   }
@@ -365,7 +381,7 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
   const measure = added?.kind === "rect" ? `${whole(added.width)} × ${whole(added.height)}` : shape?.kind === "circle" ? `R ${shape.r.toFixed(1)}` : null;
   if (!added && !shape) return null;
   return (
-    <div className={cn(FLOAT, !added && "pl-3.5")}>
+    <div className={cn(FLOAT, WRAP, !added && "pl-3.5")}>
       {added ? <OpSwitch value={added.op} onChange={setOp} /> : <span className="mr-2 text-[13px]">{shape?.kind === "circle" ? "Circle" : "Straight edge"}</span>}
       {measure ? (
         <span className={cn("mr-1 flex items-center gap-2 font-mono text-[13px]", added && "ml-2.5 @max-[599px]:hidden")}>
@@ -380,7 +396,7 @@ function SelectionBar({ drawing, scene, onEditValues }: { drawing: Drawing; scen
       <Button variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0", added && "@max-[479px]:hidden")} aria-label="Edit values" title="Edit values" onClick={() => onEditValues(selection)}>
         <Pencil />
       </Button>
-      {added ? <ShapeActions ids={[selection]} name={added.kind === "circle" ? "circle" : "rectangle"} /> : null}
+      {added ? <ShapeActions ids={[selection]} name={added.kind === "circle" ? "circle" : "rectangle"} drawing={drawing} /> : null}
     </div>
   );
 }
@@ -435,7 +451,7 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || target.closest('input:not([type="range"], [type="radio"], [type="checkbox"]), textarea, select, [contenteditable]')) return;
+      if (isTaken(event) || event.ctrlKey || event.metaKey || target.closest('input:not([type="range"], [type="radio"], [type="checkbox"]), textarea, select, [contenteditable]')) return;
       if (event.key === "+" || event.key === "=") zoomBy(ZOOM_STEP);
       else if (event.key === "-") zoomBy(1 / ZOOM_STEP);
       else if (event.key === "0") setView(null);
@@ -467,11 +483,15 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
     return pair ? skeleton.shapes[pair[0] === id ? pair[1] : pair[0]] : null;
   };
   const partner = partnerOf(hovered?.id ?? selected?.id);
-  const hints = drag?.hints ?? preview?.hints ?? [];
+  // It goes as soon as the tool is put away or the drawing is another one, also while the pointer stands still.
+  const start = (tool === "circle" || tool === "rect") && preview?.drawing === drawing ? preview : null;
+  const hints = drag?.hints ?? start?.hints ?? [];
   // What the moving shape relates to lights up. The sides of a rectangle count as the rectangle.
   const related = [...new Set(hints.flatMap((h) => (h.shapeId ? [ownerOf(h.shapeId)] : [])))].map(shapeOf).filter((s) => s !== null);
   const { imageBox } = run.trace;
   const editingRegions = tool === "regions";
+  // The upload lies beneath the logo. A solid one gives way to it, or the two could not be compared.
+  const seeThrough = style.look === "solid" && !isBlank(drawing) ? 1 - GIVES_WAY * original : 1;
 
   return (
     <div
@@ -512,7 +532,7 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
           pointerEvents="none"
         />}
         <g visibility={comparing ? "hidden" : undefined}>
-          <g opacity={editingRegions ? 0.35 : 1}>
+          <g opacity={editingRegions ? 0.35 : seeThrough}>
             <LogoLayers model={model} style={style} />
           </g>
           {editingRegions ? (
@@ -536,7 +556,7 @@ export function Canvas({ onEditValues }: { onEditValues: (id: string) => void })
           ) : null}
           {single?.kind === "rect" ? <RectHandles rect={single} color={accent} paper={background} zoom={view.zoom} /> : null}
           <SnapLayer hints={hints} color={snapColor} zoom={view.zoom} />
-          {preview ? <StartMark at={preview.at} color={preview.hints.length > 0 ? snapColor : accent} zoom={view.zoom} /> : null}
+          {start ? <StartMark at={start.at} color={start.hints.length > 0 ? snapColor : accent} zoom={view.zoom} /> : null}
         </g>
       </svg>
 

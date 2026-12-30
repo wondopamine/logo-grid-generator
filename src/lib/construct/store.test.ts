@@ -556,7 +556,6 @@ describe("overlaps", () => {
 
   it("can be cut out of the logo", () => {
     state().addShape({ kind: "rect", cx: 500, cy: 500, width: 600, height: 600, radius: 0, angle: 0 });
-    // Drawn apart, so that it does not take the square into the overlap.
     nextOp("add");
     const a = state().addShape(circle(1100))!;
     nextOp("intersect");
@@ -615,6 +614,134 @@ describe("overlaps", () => {
     const b = state().addShape(circle(600, 500, unit * 1.6180339887))!;
     state().stepSize([a, b], 1);
     expect([a, b].map((id) => sceneOf(state().drawing!).labels[id])).toEqual(["φ", "φ²"]);
+  });
+
+  it("stands on another shape and leaves it whole", () => {
+    nextOp("add");
+    state().addShape(circle(500, 600, 200));
+    const [a, b] = [state().addShape(circle(530, 350, 80))!, "added-3"];
+    nextOp("intersect");
+    state().addShape(circle(610, 350, 80));
+    expect(box()).toEqual([300, 280.7, 700, 800]);
+    expect(state().drawing!.custom.map((c) => c.group)).toEqual([undefined, "overlap-1", "overlap-1"]);
+    // Whatever the overlap does then, and wherever it goes, the shape beneath stays.
+    state().select(a, [b]);
+    state().removeShape([a, b]);
+    expect(box()).toEqual([300, 400, 700, 800]);
+  });
+
+  it("keeps a cropped logo cropped while another overlap is made on it", () => {
+    nextOp("add");
+    state().addShape(circle(500, 500, 200));
+    nextOp("intersect");
+    const crop = state().addShape(circle(600, 500, 200))!;
+    state().release(crop);
+    expect(box()).toEqual([400, 306.4, 700, 693.6]);
+    nextOp("add");
+    state().addShape(circle(500, 200, 60));
+    nextOp("intersect");
+    state().addShape(circle(560, 200, 60));
+    expect(box()).toEqual([400, 148, 700, 693.6]);
+  });
+
+  it("is made whichever of the two shapes is told to intersect, and whichever is moved over the other", () => {
+    nextOp("add");
+    const [a, b] = [state().addShape(circle(400, 500, 150))!, state().addShape(circle(550, 500, 150))!];
+    state().select(a);
+    state().setOp("intersect");
+    expect(box()).toEqual([400, 370.1, 550, 629.9]);
+    state().undo();
+    state().setShape(b, { cx: 900 }, "Move circle");
+    state().select(a);
+    state().setOp("intersect");
+    expect(box()).toEqual([750, 350, 1050, 650]);
+    state().beginDrag("Move circle");
+    state().dragShape(b, { cx: 550 });
+    expect(box()).toEqual([400, 370.1, 550, 629.9]);
+    state().dragShape(b, { cx: 890 });
+    expect(box()).toEqual([740, 350, 1040, 650]);
+    state().endGesture();
+    expect(state().drawing!.custom.map((c) => c.group)).toEqual(["overlap-1", undefined]);
+  });
+
+  it("goes to the centre line by what it covers, also while it cuts", () => {
+    const [a, b] = leaf(300);
+    state().select(a, [b]);
+    state().setOp("cut");
+    state().centre([a, b]);
+    state().setOp("add");
+    expect(box()).toEqual([450, 413.4, 550, 586.6]);
+  });
+
+  it("is mirrored as a whole right after it was drawn", () => {
+    leaf(250);
+    state().duplicate(chosen(state()), true);
+    expect(box()).toEqual([200, 413.4, 800, 586.6]);
+    state().duplicate(chosen(state()), true);
+    expect(state().drawing!.custom).toHaveLength(4);
+    expect(state().notice!.text).toBe("The mirror image of this overlap is already there.");
+  });
+
+  it("mirrors a face without doubling what lies on the centre line", () => {
+    nextOp("add");
+    const head = state().addShape(circle(500, 500, 200))!;
+    state().setOp("cut");
+    state().select(null);
+    state().setOp("cut");
+    const eye = state().addShape(circle(420, 450, 30))!;
+    state().duplicate([head, eye], true);
+    expect(state().drawing!.custom.map((c) => c.cx)).toEqual([500, 420, 580]);
+    expect(chosen(state())).toEqual(["added-3"]);
+  });
+
+  it("takes in more shapes when asked, and lets one of them go again", () => {
+    nextOp("add");
+    const [a, b, c] = [420, 500, 580].map((x) => state().addShape(circle(x))!);
+    state().overlap([a, b]);
+    expect(box()).toEqual([400, 400, 680, 600]);
+    expect(chosen(state())).toEqual([a, b]);
+    state().overlap([a, b, c]);
+    expect(state().drawing!.custom.map((s) => [s.id, s.op])).toEqual([[c, "add"], [a, "add"], [b, "intersect"]]);
+    expect(box()).toEqual([400, 408.3, 600, 591.7]);
+    state().takeOut(c);
+    expect(box()).toEqual([400, 400, 680, 600]);
+    expect(chosen(state())).toEqual([c]);
+    expect(state().past.slice(-3).map((e) => e.label)).toEqual(["Make overlap", "Make overlap", "Take shape out of an overlap"]);
+  });
+
+  it("turns as one to the angle that is asked for", () => {
+    const [a, b] = leaf(500);
+    state().turn([a, b], Math.PI / 2);
+    // On end it was, and now it lies.
+    expect(box()).toEqual([413.4, 450, 586.6, 550]);
+    state().turn([a, b], 0);
+    expect(box()).toEqual([450, 413.4, 550, 586.6]);
+  });
+
+  it("repeats a leaf around the centre into a flower that is the same all around", () => {
+    const [a, b] = leaf(500);
+    state().setShapes({ [a]: { cy: 350 }, [b]: { cy: 350 } }, "Move shapes");
+    state().repeatAround([a], 4);
+    expect(state().drawing!.custom).toHaveLength(8);
+    expect(chosen(state())).toHaveLength(8);
+    expect(box()).toEqual([263.4, 263.4, 736.6, 736.6]);
+    // Asked again, all of it is there already.
+    const steps = state().past.length;
+    state().repeatAround([a, b], 2);
+    expect(state().drawing!.custom).toHaveLength(8);
+    expect(state().past).toHaveLength(steps);
+    state().undo();
+    expect(state().drawing!.custom).toHaveLength(2);
+  });
+
+  it("counts no shape that is still waiting, and no square as golden", () => {
+    nextOp("add");
+    state().addShape(circle(300));
+    state().addShape({ kind: "rect", cx: 500, cy: 200, width: 100, height: 100, radius: 0, angle: 0 });
+    nextOp("intersect");
+    state().addShape(circle(800));
+    const { tally, working } = sceneOf(state().drawing!);
+    expect([tally.circles.total, tally.rects.total, working.length]).toEqual([1, 0, 3]);
   });
 
   it("lets an intersecting shape loose on the whole logo when asked", () => {

@@ -3,6 +3,7 @@ import { signedArea } from "./contour";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist, refreshJoints } from "./geometry";
 import { sampleLoop } from "./path";
+import { makeField } from "./raster";
 import { blank, rasterize, seeded, sketch, strokePolyline } from "./test-raster";
 import { DEFAULT_TRACE_OPTIONS, traceImage } from "./trace";
 import { ARTWORK_SIZE, TraceError, type LogoModel, type Pt, type RasterImage, type TraceOptions, type TraceResult } from "./types";
@@ -106,6 +107,67 @@ function drawn(shapes: { at: (turn: number) => Pt; closed?: boolean; pen?: numbe
   return image;
 }
 
+/** The same picture on paper with a grain, as in a photo. */
+function photographed(image: RasterImage): RasterImage {
+  const random = seeded(9);
+  for (let i = 0; i < image.data.length; i++) if (i % 4 < 3) image.data[i] *= 1 + (random() - 0.5) * 0.06;
+  return image;
+}
+
+const sum = (count: number, of: (i: number) => number) => {
+  let total = 0;
+  for (let i = 0; i < count; i++) total += of(i);
+  return total;
+};
+
+/** What JPEG does to a picture: colour at half the size, and coarse steps for the waves that each block of 8 by 8 is made of. */
+function compressed(image: RasterImage, quality: number): RasterImage {
+  const { width, height, data } = image;
+  const wave = Array.from({ length: 64 }, (_, i) => (i < 8 ? Math.SQRT1_2 : 1) * 0.5 * Math.cos((((i % 8) * 2 + 1) * (i >> 3) * Math.PI) / 16));
+  // Along the rows and turned over, so that twice does the columns as well.
+  const toWaves = (from: number[]) => from.map((_, i) => sum(8, (x) => from[(i % 8) * 8 + x] * wave[(i >> 3) * 8 + x]));
+  const fromWaves = (from: number[]) => from.map((_, i) => sum(8, (u) => from[(i % 8) * 8 + u] * wave[u * 8 + (i >> 3)]));
+  const coarse = quality < 50 ? 50 / quality : 2 - quality / 50;
+  const fromColor = [[0.299, 0.587, 0.114], [-0.169, -0.331, 0.5], [0.5, -0.419, -0.081]];
+  const toColor = [[1, 0, 1.402], [1, -0.344, -0.714], [1, 1.772, 0]];
+  const planes = fromColor.map((mix, c) => {
+    const cell = c ? 2 : 1;
+    const plane = makeField(Math.ceil(width / cell), Math.ceil(height / cell));
+    const inside = (x: number, y: number) => Math.min(plane.height - 1, y) * plane.width + Math.min(plane.width - 1, x);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        plane.data[inside(Math.floor(x / cell), Math.floor(y / cell))] += sum(3, (k) => mix[k] * data[(y * width + x) * 4 + k]) / cell ** 2;
+      }
+    }
+    for (let y = 0; y < plane.height; y += 8) {
+      for (let x = 0; x < plane.width; x += 8) {
+        const at = Array.from({ length: 64 }, (_, i) => inside(x + (i % 8), y + (i >> 3)));
+        const steps = toWaves(toWaves(at.map((i) => plane.data[i]))).map((v, i) => {
+          const step = Math.max(1, coarse * (c ? 20 : 12) * (1 + 0.6 * ((i % 8) + (i >> 3))));
+          return Math.round(v / step) * step;
+        });
+        fromWaves(fromWaves(steps)).forEach((v, i) => (plane.data[at[i]] = v));
+      }
+    }
+    // Blended back to full size, as browsers do.
+    return (x: number, y: number) => {
+      const [u, v] = [(x + 0.5) / cell - 0.5, (y + 0.5) / cell - 0.5];
+      return sum(4, (k) => {
+        const [i, j] = [Math.floor(u) + (k & 1), Math.floor(v) + (k >> 1)];
+        return (1 - Math.abs(u - i)) * (1 - Math.abs(v - j)) * plane.data[inside(Math.max(0, i), Math.max(0, j))];
+      });
+    };
+  });
+  const out = new Uint8ClampedArray(data);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const color = planes.map((plane) => plane(x, y));
+      toColor.forEach((mix, k) => (out[(y * width + x) * 4 + k] = sum(3, (c) => mix[c] * color[c])));
+    }
+  }
+  return { width, height, data: out };
+}
+
 const ringSketch = once(() => sketch(ringWithDot(), { size: 700 }));
 const tracedRing = once(() => trace(ringSketch()));
 const tracedHeart = once(() => trace(heart()));
@@ -205,8 +267,12 @@ describe("clean artwork", () => {
   });
 });
 
+const INK: [number, number, number] = [20, 20, 20];
+
+/** A round solid spot. All in pixels. */
+const dot = (image: RasterImage, x: number, y: number, width: number, color = INK) => strokePolyline(image, [{ x, y }, { x, y }], false, width, color);
+
 describe("small parts", () => {
-  const INK: [number, number, number] = [20, 20, 20];
   /** A large disc on white with something small beside it. */
   const besideDisc = (size: number, draw: (image: RasterImage) => void) => {
     const image = blank(size, "#ffffff");
@@ -214,8 +280,6 @@ describe("small parts", () => {
     draw(image);
     return image;
   };
-  const dot = (image: RasterImage, x: number, y: number, width: number, color = INK) => strokePolyline(image, [{ x, y }, { x, y }], false, width, color);
-
   it("keeps a dot a few pixels wide outside the main shape", () => {
     const t = trace(besideDisc(1000, (image) => dot(image, 940, 100, 8)));
     expect(pathsOf(t)).toHaveLength(2);
@@ -260,7 +324,7 @@ describe("small parts", () => {
   it("says how many it had to leave out", () => {
     const t = trace(besideDisc(1000, (image) => [100, 200, 300].forEach((y) => paint(image, (u, v) => Math.abs(u - 940) < 1 && Math.abs(v - y) < 1, INK))));
     expect(pathsOf(t)).toHaveLength(1);
-    expect(t.leftOut).toBe(3);
+    expect(t.leftOut).toEqual({ specks: 3 });
     expect(trace(rasterize(ringWithDot(), 300)).leftOut).toBeUndefined();
   });
 
@@ -281,6 +345,249 @@ describe("small parts", () => {
     const t = trace(image);
     expect(t).toMatchObject({ kind: "solid", rough: true });
     expect(pathsOf(t)).toHaveLength(2);
+  });
+});
+
+describe("thin bands in a second colour", () => {
+  const circle = Array.from({ length: 240 }, (_, i) => ({ x: 350.3 + 250 * Math.cos((i / 120) * Math.PI), y: 350 + 250 * Math.sin((i / 120) * Math.PI) }));
+  /** A pink disc of radius 250. */
+  const disc = () => {
+    const image = blank(700, "#ffffff");
+    dot(image, 350.3, 350, 500, [255, 136, 136]);
+    return image;
+  };
+  const outlined = (width: number) => {
+    const image = disc();
+    strokePolyline(image, circle, true, width, [0, 0, 255]);
+    return image;
+  };
+  /** From the leftmost to the rightmost point of each path, in pixels of the upload. */
+  const widths = (t: TraceResult) =>
+    t.layers.map((l) => l.paths.map(({ points }) => (Math.max(...points.map((p) => p.x)) - Math.min(...points.map((p) => p.x))) / t.pixelSize!));
+
+  it.each([1.5, 2, 2.5, 3, 4])("keeps an outline %d pixels thick", (width) => {
+    const t = trace(outlined(width));
+    // The line lies on top of the disc: two shapes of nearly the same size would be evened out later.
+    expect(t.layers.map((l) => l.color)).toEqual(["#ff8888", "#0000ff"]);
+    const [[body], [outer, inner]] = widths(t);
+    expect(t.layers[1].paths).toHaveLength(2);
+    expect(Math.abs(body - (500 + width))).toBeLessThan(0.8);
+    expect(Math.abs(outer - (500 + width))).toBeLessThan(0.8);
+    expect(Math.abs(outer - inner - 2 * width)).toBeLessThan(0.8);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("keeps a line across a shape", () => {
+    const image = disc();
+    strokePolyline(image, [{ x: 200, y: 280 }, { x: 500, y: 420 }], false, 2, [20, 20, 90]);
+    const t = trace(image);
+    expect(t.layers.map((l) => [l.color, l.paths.length])).toEqual([["#ff8888", 1], ["#14145a", 1]]);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("counts one that is too thin to be drawn", () => {
+    const t = trace(outlined(0.8));
+    expect(t.layers.map((l) => l.color)).toEqual(["#ff8888"]);
+    expect(t.leftOut).toEqual({ strips: 1 });
+  });
+
+  const threeColors = () => {
+    const image = disc();
+    dot(image, 480, 350, 300, [30, 60, 160]);
+    dot(image, 200, 350, 120, [250, 200, 0]);
+    return image;
+  };
+
+  it("does not take the soft edge between two colours for one", () => {
+    const t = trace(threeColors());
+    expect(t.layers).toHaveLength(3);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it.each([90, 75])("keeps an outline in a file that was compressed to %d", (quality) => {
+    const t = trace(compressed(outlined(3), quality));
+    expect(t.rough).toBe(false);
+    expect(t.layers).toHaveLength(2);
+    const [[body], [outer, inner]] = widths(t);
+    expect(Math.abs(body - 503)).toBeLessThan(1.5);
+    expect(Math.abs(outer - inner - 6)).toBeLessThan(1.5);
+  });
+
+  it.each([75, 50, 35])("does not take what compression to %d leaves along an edge for one", (quality) => {
+    const bars = blank(700, "#5a5ad6");
+    for (const x of [100, 251, 402, 553]) paint(bars, (px, py) => px > x && px < x + 71 && py > 60 && py < 640, [255, 255, 255]);
+    for (const [image, colors] of [[threeColors(), 3], [bars, 1]] as const) {
+      const t = trace(compressed(image, quality));
+      expect(t.rough).toBe(false);
+      expect(t.layers).toHaveLength(colors);
+      expect(t.leftOut).toBeUndefined();
+    }
+  });
+});
+
+describe("solid parts of a sketch", () => {
+  const PEN_INK: [number, number, number] = [44, 44, 50];
+  const place = (t: TraceResult, x: number, y: number) => ({ x: t.imageBox.x + x * t.pixelSize!, y: t.imageBox.y + y * t.pixelSize! });
+  /** The closed path that goes around this spot most tightly. */
+  const around = (paths: TraceResult["layers"][number]["paths"], c: Pt) =>
+    paths
+      .filter(({ points }) => Math.min(...points.map((p) => p.x)) < c.x && Math.max(...points.map((p) => p.x)) > c.x && Math.min(...points.map((p) => p.y)) < c.y && Math.max(...points.map((p) => p.y)) > c.y)
+      .sort((a, b) => Math.abs(signedArea(a.points)) - Math.abs(signedArea(b.points)))[0];
+  /** That a path is the edge of a dot of this width, all in pixels of the upload. */
+  const expectDot = (t: TraceResult, paths: TraceResult["layers"][number]["paths"], x: number, y: number, width: number) => {
+    const centre = place(t, x, y);
+    const radii = around(paths, centre).points.map((p) => dist(p, centre) / t.pixelSize!);
+    expect(Math.max(...radii)).toBeLessThan(width / 2 + 1);
+    expect(Math.min(...radii)).toBeGreaterThan(width / 2 - 1);
+  };
+  const withDot = (image: RasterImage, x: number, y: number, width: number) => {
+    dot(image, x, y, width, PEN_INK);
+    return image;
+  };
+  const cup = () => ({ at: circleAt(500, 500, 260) });
+
+  it("adds an eye to an outline as a filled loop with the edge of its ink", () => {
+    const plain = tracedRing();
+    // In the white middle of the ring.
+    const t = trace(withDot(sketch(ringWithDot(), { size: 700 }), 330, 370, 40));
+    expect(t.kind).toBe("outline");
+    expect(pathsOf(t)).toHaveLength(pathsOf(plain).length + 1);
+    expectDot(t, pathsOf(t), 330, 370, 40);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("cuts an eye out of a shape that is filled, and lets it be switched like any area", () => {
+    const image = withDot(drawn([cup()]), 380, 330, 30);
+    const t = trace(image);
+    expect(t.kind).toBe("outline");
+    expect(t.regions.map((r) => r.filled)).toEqual([true, false]);
+    expect(pathsOf(t)).toHaveLength(2);
+    expect(signedArea(pathsOf(t)[1].points)).toBeLessThan(0);
+    expectDot(t, pathsOf(t), 380, 330, 30);
+    const [body, eye] = t.regions;
+    expect(pathsOf(trace(image, { regionFill: { [eye.id]: true } }))).toHaveLength(1);
+    // With the body left open, the eye is what there is to see.
+    const open = trace(image, { regionFill: { [body.id]: false } });
+    expect(pathsOf(open)).toHaveLength(1);
+    expectDot(open, pathsOf(open), 380, 330, 30);
+    expect(open.imageBox).toEqual(t.imageBox);
+  });
+
+  it.each([
+    ["wider than the pen", 36],
+    ["as wide as the pen", 15],
+  ])("keeps the dot of a line drawing as a filled shape: %s", (_, width) => {
+    const image = () => sketch(lineS(), { pen: 20, wobble: 3, size: 700 });
+    const plain = trace(image());
+    const t = trace(withDot(image(), 560, 120, width));
+    expect(t.kind).toBe("line");
+    expect(t.layers.map((l) => [l.mode, l.paths.length])).toEqual([["stroke", 1], ["fill", 1]]);
+    expect(t.layers[1]).toMatchObject({ color: t.layers[0].color, strokeWidth: 0 });
+    expectDot(t, t.layers[1].paths, 560, 120, width);
+    const width0 = (r: TraceResult) => r.layers[0].strokeWidth / r.pixelSize!;
+    expect(width0(t)).toBeCloseTo(width0(plain), 1);
+    expect(t.leftOut).toBeUndefined();
+  });
+
+  it("does not take a drawing for a filled shape because of a large eye", () => {
+    const t = trace(withDot(drawn([cup()]), 350, 350, 110));
+    expect(t.detectedKind).toBe("outline");
+    expect(pathsOf(t)).toHaveLength(2);
+  });
+
+  it("evens out a pair of eyes, each as large as it was drawn", () => {
+    const image = withDot(withDot(drawn([cup()]), 290, 300, 20), 402, 309, 20);
+    const t = trace(image);
+    expect(t.mirror.applied).toBe(true);
+    expect(pathsOf(t)).toHaveLength(3);
+    expect(asymmetry(t)).toBeLessThan(0.3);
+    for (const { points } of pathsOf(t).slice(1)) expect(Math.sqrt((-signedArea(points) * 4) / Math.PI) / t.pixelSize!).toBeCloseTo(20, 0);
+  });
+
+  it("never mirrors a single dot away", () => {
+    const image = withDot(heart(), 560, 120, 24);
+    const t = trace(image);
+    expect(t.mirror.applied).toBe(false);
+    expect(pathsOf(t)).toHaveLength(2);
+    // Told to mirror, it is copied with its half, or gone with it.
+    expect(pathsOf(trace(image, { mirror: "right" }))).toHaveLength(3);
+    expect(pathsOf(trace(image, { mirror: "on" }))).toHaveLength(1);
+    const marker = withDot(paperDisc(), 630, 90, 14);
+    expect(trace(marker).mirror.applied).toBe(false);
+    expect(pathsOf(trace(marker))).toHaveLength(2);
+  });
+
+  it("does not leave the rim of a dot that belongs to the other half", () => {
+    // Drawn just left of the axis, so that a sliver of it reaches over.
+    const image = withDot(sketch(ringWithDot(), { size: 700 }), 334, 370, 44);
+    expect(pathsOf(trace(image, { mirror: "on" }))).toHaveLength(3);
+    const right = trace(image, { mirror: "right" });
+    expect(pathsOf(right)).toHaveLength(2);
+  });
+
+  it("copies the dots of the half that is kept in a line drawing", () => {
+    const image = withDot(sketch(lineS(), { pen: 20, wobble: 3, size: 700 }), 560, 120, 30);
+    const right = trace(image, { mirror: "right" });
+    expect(right.layers.map((l) => l.mode)).toEqual(["stroke", "fill"]);
+    expect(right.layers[1].paths).toHaveLength(2);
+    const left = trace(image, { mirror: "on" });
+    expect(left.layers.map((l) => l.mode)).toEqual(["stroke"]);
+    expect(left.source!.map((l) => l.mode)).toEqual(["stroke", "fill"]);
+  });
+
+  /** A marker disc on grainy paper. */
+  const paperDisc = () => photographed(withDot(blank(700, "#dad7cc"), 340, 360, 420));
+
+  it("keeps a small dot beside a marker drawing if it is clearly inked, and drops dust", () => {
+    expect(trace(paperDisc())).toMatchObject({ kind: "solid", rough: true });
+    const t = trace(withDot(paperDisc(), 630, 90, 9));
+    expect(pathsOf(t)).toHaveLength(2);
+    expectDot(t, pathsOf(t), 630, 90, 9);
+    expect(pathsOf(trace(withDot(paperDisc(), 630, 90, 3)))).toHaveLength(1);
+    const pale = paperDisc();
+    dot(pale, 630, 90, 9, [150, 148, 140]);
+    expect(pathsOf(trace(pale))).toHaveLength(1);
+  });
+
+  it("does not take the crumbs that compression leaves along an edge for dots", () => {
+    const image = blank(700, "#dad7cc");
+    // A faint line that is dark enough here and there.
+    strokePolyline(image, [{ x: 640, y: 80 }, { x: 640, y: 640 }], false, 5, [142, 140, 134]);
+    for (let y = 80; y < 640; y += 40) strokePolyline(image, [{ x: 640, y }, { x: 641, y: y + 10 }], false, 2, PEN_INK);
+    const t = trace(photographed(withDot(image, 340, 360, 420)));
+    expect(t).toMatchObject({ kind: "solid", rough: true });
+    expect(pathsOf(t)).toHaveLength(1);
+  });
+
+  it("counts a solid part that hangs on to the outline", () => {
+    const t = trace(withDot(sketch(roundedSquare(), { size: 700 }), 350, 140, 44));
+    expect(t.kind).toBe("outline");
+    expect(t.leftOut).toEqual({ solids: 1 });
+  });
+});
+
+describe("lines that enclose nothing", () => {
+  const leaf = [
+    { at: (turn: number) => ({ x: 200 + 600 * turn, y: 500 - 220 * Math.sin(Math.PI * turn) }), closed: false },
+    { at: (turn: number) => ({ x: 200 + 600 * turn, y: 500 + 220 * Math.sin(Math.PI * turn) }), closed: false },
+  ];
+  const vein = { at: (turn: number) => ({ x: 200 + 450 * turn, y: 500 }), closed: false };
+  const sideVein = { at: (turn: number) => ({ x: 420 + 90 * turn, y: 500 - 120 * turn }), closed: false };
+  const stem = { at: (turn: number) => ({ x: 800 + 130 * turn, y: 500 + 60 * turn }), closed: false };
+
+  it("counts those that a filled outline leaves out", () => {
+    expect(trace(drawn(leaf), { kind: "outline" }).leftOut).toBeUndefined();
+    expect(trace(drawn([...leaf, vein]), { kind: "outline" }).leftOut).toEqual({ lines: 1 });
+    expect(trace(drawn([...leaf, vein, sideVein]), { kind: "outline" }).leftOut).toEqual({ lines: 2 });
+    expect(trace(drawn([...leaf, stem]), { kind: "outline" }).leftOut).toEqual({ lines: 1 });
+    // Read as lines, all of it is there.
+    expect(trace(drawn([...leaf, vein]), { kind: "line" }).leftOut).toBeUndefined();
+  });
+
+  it("says nothing of a line that divides a shape", () => {
+    const divide = { at: (turn: number) => ({ x: 200 + 600 * turn, y: 500 }), closed: false };
+    expect(trace(drawn([...leaf, divide]), { kind: "outline" }).leftOut).toBeUndefined();
+    expect(tracedRing().leftOut).toBeUndefined();
   });
 });
 
@@ -413,6 +720,24 @@ describe("line drawings", () => {
     }
   });
 
+  it("closes an outline that stops short of the corner another line starts from", () => {
+    // A leaf drawn from its tip and round again, but not quite back to it, and its vein.
+    const tip = { x: 180, y: 820 };
+    const side = (bulge: number) => (turn: number) => ({
+      x: tip.x + 640 * turn + bulge * Math.sin(Math.PI * turn),
+      y: tip.y - 640 * turn + bulge * Math.sin(Math.PI * turn),
+    });
+    const outline = (turn: number) => (turn < 0.5 ? side(200)(turn * 2) : side(-200)(2 - turn * 2));
+    const image = drawn([{ at: (turn) => outline(turn * 0.992), closed: false }, { at: (turn) => ({ x: tip.x + 430 * turn, y: tip.y - 430 * turn }), closed: false }], 2);
+    const t = trace(photographed(image), { kind: "line" });
+    expect(pathsOf(t).map((p) => p.closed)).toEqual([true, false]);
+    const [rim, vein] = pathsOf(t);
+    const corner = { x: t.imageBox.x + (tip.x * t.imageBox.width) / 1000, y: t.imageBox.y + (tip.y * t.imageBox.height) / 1000 };
+    expect(distanceTo(corner, rim)).toBeLessThan(6);
+    const ends = [vein.points[0], vein.points[vein.points.length - 1]];
+    expect(Math.min(...ends.map((e) => distanceTo(e, rim)))).toBeLessThan(1);
+  });
+
   it("keeps a closed stroke closed, also when the pen stopped just short", () => {
     for (const gap of [0, 12]) {
       expect(pathsOf(trace(sketch(roundedSquare(), { gap, size: 500 }), { kind: "line" })).map((p) => p.closed)).toEqual([true]);
@@ -540,9 +865,57 @@ describe("mirroring", () => {
       for (const { points, closed } of pathsOf(line)) if (!closed) for (const end of [points[0], points.at(-1)!]) expect(Math.abs(end.x - line.mirror.x)).toBeGreaterThan(5);
     });
 
+    it("gets its right half copied over instead when asked to", () => {
+      const cases: [RasterImage, Partial<TraceOptions>][] = [
+        [rasterize(ringWithDot(), 300), {}],
+        [ringSketch(), {}],
+        [ringSketch(), { kind: "solid" }],
+        [sketch(lineS(), { size: 600, wobble: 3 }), {}],
+      ];
+      for (const [image, options] of cases) {
+        const t = trace(image, { ...options, mirror: "right" });
+        expect(t.mirror).toMatchObject({ applied: true, reflected: true, kept: "right" });
+        expect(asymmetry(t)).toBeLessThan(0.1);
+        const upload = t.source!.flatMap((l) => l.paths);
+        const right = pathsOf(t).flatMap((path) => path.points.filter((p) => p.x > t.mirror.x + 2));
+        expect(right.length).toBeGreaterThan(50);
+        expect(Math.max(...right.map((p) => Math.min(...upload.map((o) => distanceTo(p, o)))))).toBeLessThan(0.5);
+      }
+      expect(trace(rasterize(ringWithDot(), 300), { mirror: "on" }).mirror.kept).toBe("left");
+    });
+
+    it("gives the same as the left half of its mirror image", () => {
+      const image = rasterize(ringWithDot(), 301);
+      const flipped = { ...image, data: image.data.slice() };
+      for (let y = 0; y < 301; y++) for (let x = 0; x < 301; x++) flipped.data.set(image.data.subarray((y * 301 + x) * 4, (y * 301 + x) * 4 + 4), (y * 301 + 300 - x) * 4);
+      const [right, left] = [trace(image, { mirror: "right" }), trace(flipped, { mirror: "on" })];
+      expect(pathsOf(right)).toHaveLength(pathsOf(left).length);
+      // The fold lies on whole or half pixels, which are a unit wide here.
+      for (const { points } of pathsOf(right)) for (const p of points) expect(Math.min(...pathsOf(left).map((o) => distanceTo(p, o)))).toBeLessThan(1);
+    });
+
+    it("names the half that has nothing in it", () => {
+      // A wedge on one side, and on the other a hair too thin to become a part of the logo.
+      const lopsided = (mirrored: boolean) =>
+        paint(
+          blank(1000, "#ffffff"),
+          (x, y) => {
+            const u = mirrored ? 1000 - x : x;
+            return (u > 700 && u < 900 && y > 300 && y < 300 + (u - 700)) || (u > 100 && u < 101 && y > 400 && y < 412);
+          },
+          INK,
+        );
+      expect(errorFrom(() => trace(lopsided(false), { mirror: "on" })).message).toMatch(/nothing in the left half/);
+      expect(errorFrom(() => trace(lopsided(true), { mirror: "right" })).message).toMatch(/nothing in the right half/);
+      expect(trace(lopsided(false), { mirror: "right" }).mirror.kept).toBe("right");
+    });
+
     it("only evens out what is nearly symmetric", () => {
       expect(tracedHeart().mirror.reflected).toBeFalsy();
-      expect(trace(heart(), { mirror: "on" }).layers).toEqual(tracedHeart().layers);
+      for (const mirror of ["on", "right"] as const) {
+        expect(trace(heart(), { mirror }).layers).toEqual(tracedHeart().layers);
+        expect(trace(heart(), { mirror }).mirror.kept).toBeUndefined();
+      }
     });
   });
 

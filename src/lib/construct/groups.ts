@@ -2,7 +2,7 @@
  * Overlaps: added shapes of which only what an intersecting shape covers is kept.
  * The list of added shapes stays flat. The members of a group stand next to each other in it.
  */
-import { addedId } from "./added";
+import { addedId, sameForm } from "./added";
 import { combineShapes, type AddedOp, type AddedShape } from "./combine";
 import type { LogoModel } from "./types";
 
@@ -17,7 +17,7 @@ const PREFIX = "overlap-";
 const NOTHING: LogoModel = { shapes: {}, layers: [], mirrorX: null, pairs: [] };
 
 /** The same shape on its own. */
-function loose<S extends AddedShape>(shape: S): S {
+export function loose<S extends AddedShape>(shape: S): S {
   const rest = { ...shape };
   delete rest.group;
   return rest;
@@ -66,45 +66,113 @@ const leavesInk = (model: LogoModel, shapes: AddedShape[]): boolean =>
 export const isWaiting = (custom: readonly AddedShape[], shape: AddedShape): boolean =>
   shape.op === "intersect" && shape.group !== undefined && !blockOf(custom, shape.id).some((s) => s.op === "add");
 
+const opOf = ({ groups }: Stack, group: string): AddedOp => groups[group] ?? "add";
+
+/** Whether an intersecting shape can keep a part of this: an added shape, or an overlap that is added as a whole. */
+const isAdding = (stack: Stack, block: AddedShape[]): boolean =>
+  block.some((s) => s.op === "add") && (block[0].group === undefined || opOf(stack, block[0].group) === "add");
+
+/** The topmost of `blocks` that `shape` has something in common with. What was cut out since then is not in it. */
+function hostOf(stack: Stack, shape: AddedShape, blocks: AddedShape[][]): AddedShape[] | undefined {
+  return blocks.findLast((block) => {
+    if (!isAdding(stack, block)) return false;
+    const since = stack.custom.slice(stack.custom.findIndex((s) => s.id === block.at(-1)!.id) + 1);
+    return leavesInk(NOTHING, [...block.map(loose), loose(shape), ...since.filter((s) => s.op === "cut" && s.group === undefined)]);
+  });
+}
+
 /**
- * Finds out what the intersecting shape `id` works on: the loose shapes it touches, or else
- * the upload with everything on it, or else the topmost group it touches. Groups count as finished.
+ * Puts the intersecting shape into one group with what it works on. The group takes the place that
+ * this had in the list, so that everything else goes on doing exactly what it did.
+ */
+function joined(stack: Stack, shape: AddedShape, host: AddedShape[]): Stack {
+  const rest = stack.custom.filter((s) => s.id !== shape.id);
+  const group = host[0].group ?? freeGroup(rest);
+  const members = [...host, shape].map((s) => ({ ...s, group }));
+  return tidy({ ...stack, custom: blocksOf(rest).flatMap((block) => (block[0].id === host[0].id ? members : block)) });
+}
+
+/**
+ * Finds out what the intersecting shape `id` works on: the last thing it touches of what was added
+ * before it, or else after it, or else the upload with everything on it.
  */
 export function settleIntersect(stack: Stack, id: string, upload: LogoModel): Stack {
   const at = stack.custom.findIndex((s) => s.id === id);
   const shape = stack.custom[at];
   if (shape?.op !== "intersect") return stack;
+  const host = hostOf(stack, shape, blocksOf(stack.custom.slice(0, at))) ?? hostOf(stack, shape, blocksOf(stack.custom.slice(at + 1)));
+  if (host) return joined(stack, shape, host);
   const alone = loose(shape);
-  const before = blocksOf(stack.custom.slice(0, at));
-  const after = stack.custom.slice(at + 1);
-  const touches = (block: AddedShape[]) => leavesInk(NOTHING, [...block.map(loose), alone]);
-  const isLoose = ([first]: AddedShape[]) => !first.group;
-
-  const first = before.findIndex((block) => isLoose(block) && block[0].op === "add" && touches(block));
-  if (first >= 0) {
-    // What was cut out of those shapes since then stays cut out of them.
-    const joins = (block: AddedShape[], i: number) =>
-      i >= first && isLoose(block) && (block[0].op === "add" ? touches(block) : block[0].op !== "guide");
-    const group = freeGroup(stack.custom.filter((s) => s.id !== id));
-    const members = [...before.filter(joins).flat(), alone].map((s) => ({ ...s, group }));
-    return tidy({ ...stack, custom: [...before.filter((b, i) => !joins(b, i)).flat(), ...members, ...after] });
-  }
-  if (leavesInk(upload, [alone])) return tidy({ ...stack, custom: [...before.flat(), alone, ...after] });
-  const host = before.findLast((block) => !isLoose(block) && (stack.groups[block[0].group!] ?? "add") === "add" && touches(block));
-  if (host) {
-    const joined = before.flatMap((block) => (block === host ? [...block, { ...alone, group: host[0].group }] : block));
-    return tidy({ ...stack, custom: [...joined, ...after] });
-  }
-  const group = freeGroup(stack.custom.filter((s) => s.id !== id));
-  return tidy({ ...stack, custom: [...before.flat(), { ...alone, group }, ...after] });
+  const own = leavesInk(upload, [alone]) ? alone : { ...alone, group: freeGroup(stack.custom.filter((s) => s.id !== id)) };
+  return tidy({ ...stack, custom: stack.custom.with(at, own) });
 }
 
-/** Every member of the group of `id` for itself again, so that an intersecting one works on the whole logo. */
-export function ungroup({ custom, groups }: Stack, id: string): Stack {
-  const group = custom.find((s) => s.id === id)?.group;
-  if (!group) return { custom, groups };
-  const op = groups[group] ?? "add";
-  return tidy({ groups, custom: custom.map((s) => (s.group === group ? { ...loose(s), op: s.op === "add" ? op : s.op } : s)) });
+/** The other way round: gives the shapes with these ids to intersecting ones that were still waiting for something to work on. */
+export function joinWaiting(stack: Stack, ids: readonly string[]): Stack {
+  return stack.custom.reduce((now, shape) => {
+    if (ids.includes(shape.id) || !isWaiting(now.custom, shape)) return now;
+    const host = hostOf(now, shape, blocksOf(now.custom).filter((block) => block.some((s) => ids.includes(s.id))));
+    return host ? joined(now, shape, host) : now;
+  }, stack);
+}
+
+/** Takes the group of `id` apart. Its intersecting shapes come last, so that they work on the whole logo. */
+export function ungroup(stack: Stack, id: string): Stack {
+  const group = stack.custom.find((s) => s.id === id)?.group;
+  if (!group) return stack;
+  const free = stack.custom.map((s) => (s.group === group ? { ...loose(s), op: s.op === "add" ? opOf(stack, group) : s.op } : s));
+  const last = new Set(stack.custom.filter((s) => s.group === group && s.op === "intersect").map((s) => s.id));
+  return tidy({ ...stack, custom: [...free.filter((s) => !last.has(s.id)), ...free.filter((s) => last.has(s.id))] });
+}
+
+/** Whether a group is still one without this shape. */
+export function canTakeOut(custom: readonly AddedShape[], shape: AddedShape): boolean {
+  if (shape.group === undefined || shape.op === "intersect") return false;
+  return blockOf(custom, shape.id).some((s) => s.op === "add" && s.id !== shape.id);
+}
+
+/** Puts one shape of a group on its own again. It goes on doing what the group did. */
+export function takeOut(stack: Stack, id: string): Stack {
+  const block = blockOf(stack.custom, id);
+  const shape = block.find((s) => s.id === id);
+  if (!shape || !canTakeOut(stack.custom, shape)) return stack;
+  const own = { ...loose(shape), op: shape.op === "add" ? opOf(stack, shape.group!) : shape.op };
+  return tidy({ ...stack, custom: blocksOf(stack.custom).flatMap((b) => (b[0].id === block[0].id ? [own, ...block.filter((s) => s !== shape)] : b)) });
+}
+
+/** The groups among the shapes with these ids, whole, and the shapes on their own. Guides are left out. */
+function sorted(custom: readonly AddedShape[], ids: readonly string[]): { grouped: AddedShape[][]; single: AddedShape[] } {
+  const blocks = blocksOf(custom).filter((block) => block.some((s) => ids.includes(s.id)));
+  return { grouped: blocks.filter((b) => b[0].group !== undefined), single: blocks.flatMap((b) => (b[0].group === undefined && b[0].op !== "guide" ? b : [])) };
+}
+
+/**
+ * What `overlap` would make of the shapes with these ids: a new overlap that keeps what they have in
+ * common, or a larger one out of an overlap and shapes beside it. null when neither makes sense.
+ */
+export function overlapKind(custom: readonly AddedShape[], ids: readonly string[]): "common" | "into" | null {
+  const { grouped, single } = sorted(custom, ids);
+  if (single.some((s) => s.op === "intersect")) return null;
+  if (grouped.length === 1 && single.length > 0) return "into";
+  return grouped.length === 0 && single.filter((s) => s.op === "add").length > 1 ? "common" : null;
+}
+
+export function overlap(stack: Stack, ids: readonly string[]): Stack {
+  const kind = overlapKind(stack.custom, ids);
+  if (!kind) return stack;
+  const { grouped, single } = sorted(stack.custom, ids);
+  const first = single.find((s) => s.op === "add");
+  const members =
+    kind === "common"
+      ? single.map((s) => (s.op === "add" && s !== first ? { ...s, op: "intersect" as const } : s))
+      : // Only what comes before an intersecting shape is kept to it, and cuts work on what comes before them.
+        [...single.filter((s) => s.op === "add"), ...grouped[0], ...single.filter((s) => s.op === "cut")];
+  const group = grouped[0]?.[0].group ?? freeGroup(stack.custom);
+  const gone = new Set(members.map((s) => s.id));
+  // In the place of the earliest of them, so that what was cut out of it stays cut out.
+  const at = stack.custom.findIndex((s) => gone.has(s.id));
+  const custom = stack.custom.flatMap((s, i) => (i === at ? members.map((m) => ({ ...m, group })) : gone.has(s.id) ? [] : [s]));
+  return tidy({ ...stack, custom });
 }
 
 export function without({ custom, groups }: Stack, ids: ReadonlySet<string>): Stack {
@@ -136,34 +204,59 @@ export function moveInOrder(stack: Stack, id: string, direction: 1 | -1, whole: 
   return to < 0 || to >= blocks.length ? stack : { ...stack, custom: swapped(blocks, at, to).flat() };
 }
 
-/** Copies of the shapes with these ids, changed by `change` and stacked on top of the originals. A whole group gives a new group. */
-export function withCopies(stack: Stack, ids: ReadonlySet<string>, change: (shape: AddedShape) => AddedShape): Stack & { copies: string[] } {
-  const copies: string[] = [];
+/** Nothing but the common part of its shapes, whichever of them is the one that is added. */
+const isCommonPart = (block: AddedShape[]) => block.length > 1 && block.filter((s) => s.op === "add").length === 1 && block.every((s) => s.op === "add" || s.op === "intersect");
+
+/** Whether what `change` makes of a block, such as its mirror image, is there already: as the block itself, or as another one that does the same. */
+export function hasImage(stack: Stack, block: AddedShape[], change: (shape: AddedShape) => AddedShape): boolean {
+  const does = (b: AddedShape[]) => (b[0].group === undefined ? undefined : opOf(stack, b[0].group));
+  const images = block.map(change);
+  return blocksOf(stack.custom).some(
+    (other) =>
+      other.length === block.length &&
+      does(other) === does(block) &&
+      images.every((image) => other.some((s) => sameForm(s, image) && (s.op === image.op || (isCommonPart(block) && isCommonPart(other))))),
+  );
+}
+
+/**
+ * Copies of the shapes with these ids, changed by `change`. They are stacked on top of the originals, or
+ * with `beside` each right after its own, so that a shape and its reflection meet the same cuts.
+ */
+export function withCopies(stack: Stack, ids: ReadonlySet<string>, change: (shape: AddedShape) => AddedShape, beside = false): Stack & { copies: string[] } {
+  const all = [...stack.custom];
   const groups = { ...stack.groups };
-  let custom = stack.custom;
-  let last = -1;
-  const made: AddedShape[] = [];
+  const copies: string[] = [];
   const copy = (shape: AddedShape, group: string | undefined): AddedShape => {
-    const id = freeId([...custom, ...made]);
-    copies.push(id);
-    return { ...change(loose(shape)), id, ...(group && { group }) };
+    const made = { ...change(loose(shape)), id: freeId(all), ...(group && { group }) };
+    copies.push(made.id);
+    all.push(made);
+    return made;
   };
+  const blocks: AddedShape[][] = [];
+  const onTop: AddedShape[][] = [];
+  let last = 0;
   for (const block of blocksOf(stack.custom)) {
     const chosen = block.filter((s) => ids.has(s.id));
-    if (chosen.length === 0) continue;
     const { group } = block[0];
-    if (group && chosen.length < block.length) {
+    if (chosen.length > 0 && chosen.length < block.length && !needsAll(block, chosen, change)) {
       // A part of a group goes on doing its work there.
-      for (const shape of chosen) {
-        const at = custom.findIndex((s) => s.id === shape.id) + 1;
-        custom = [...custom.slice(0, at), copy(shape, group), ...custom.slice(at)];
-      }
+      blocks.push(block.flatMap((s) => (chosen.includes(s) ? [s, copy(s, group)] : [s])));
       continue;
     }
-    const own = group && freeGroup([...custom, ...made]);
+    blocks.push(block);
+    if (chosen.length === 0) continue;
+    const own = group && freeGroup(all);
     if (group && own && group in groups) groups[own] = groups[group];
-    for (const shape of chosen) made.push(copy(shape, own));
-    last = custom.findIndex((s) => s.id === block.at(-1)!.id);
+    (beside ? blocks : onTop).push(block.map((s) => copy(s, own)));
+    last = blocks.length;
   }
-  return { custom: [...custom.slice(0, last + 1), ...made, ...custom.slice(last + 1)], groups, copies };
+  return { custom: [...blocks.slice(0, last), ...onTop, ...blocks.slice(last)].flat(), groups, copies };
+}
+
+/** A second intersecting shape can only take more away, and a copy that lies outside of the first one would not show. Then the whole group is meant. */
+function needsAll(block: AddedShape[], chosen: AddedShape[], change: (shape: AddedShape) => AddedShape): boolean {
+  if (chosen.some((s) => s.op === "intersect")) return true;
+  const limits = block.filter((s) => s.op === "intersect").map(loose);
+  return chosen.some((s) => s.op === "add") && !leavesInk(NOTHING, [...chosen.filter((s) => s.op === "add").map((s) => change(loose(s))), ...limits]);
 }

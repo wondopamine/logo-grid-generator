@@ -1,4 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
+import { combineShapes, type AddedShape } from "./combine";
+import { drift } from "./drift";
 import { buildLogoSvg } from "./export-svg";
 import { lineS, ringWithDot, roundedSquare } from "./fixtures";
 import { dist } from "./geometry";
@@ -6,10 +8,10 @@ import { buildGuides, DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS } from "./proportions";
 import { editShape } from "./solver";
-import { rasterize, sketch } from "./test-raster";
+import { rasterize, sketch, strokePolyline } from "./test-raster";
 import { defaultStyle } from "./themes";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
-import { ARTWORK_SIZE, PHI, TraceError, type CircleShape, type LogoModel, type ProportionSystem, type RasterImage } from "./types";
+import { ARTWORK_SIZE, PHI, TraceError, type CircleShape, type LogoModel, type ProportionSystem, type RasterImage, type TraceOptions } from "./types";
 
 const image = rasterize(ringWithDot(), 600);
 const options: PipelineOptions = { trace: DEFAULT_TRACE_OPTIONS, detail: null, proportions: DEFAULT_PROPORTIONS };
@@ -80,6 +82,17 @@ describe("going back to a setting", () => {
     expect(filling({ a: false })).toBe(emptied);
   });
 
+  it("tells the halves apart that a mirrored logo can be made of", () => {
+    const upload = { ...image };
+    const mirrored = (mirror: TraceOptions["mirror"], previous?: PipelineRun) => runPipeline(upload, { ...options, trace: { ...options.trace, mirror } }, previous);
+    const left = mirrored("on");
+    const right = mirrored("right", left);
+    expect(left.trace.mirror).toMatchObject({ reflected: true, kept: "left" });
+    expect(right.trace.mirror).toMatchObject({ reflected: true, kept: "right" });
+    expect(mirrored("on", right).trace).toBe(left.trace);
+    expect(mirrored("right").trace).toBe(right.trace);
+  });
+
   it("remembers the last few results only", () => {
     const upload = { ...image };
     const start = runPipeline(upload, options);
@@ -147,6 +160,49 @@ describe("pen width", () => {
 
   it("means nothing to filled shapes", () => {
     expect(runPipeline(image, { ...options, penWidth: 30 }, first).model).toEqual(first.model);
+  });
+});
+
+describe("a pen line with a solid dot", () => {
+  const upload = sketch(lineS(), { size: 500 });
+  strokePolyline(upload, [{ x: 420, y: 90 }, { x: 420, y: 90 }], false, 24, [44, 44, 50]);
+  let run: PipelineRun;
+  beforeAll(() => {
+    run = runPipeline(upload, options);
+  });
+  const modes = (model: LogoModel) => model.layers.map((l) => l.mode);
+
+  it("has the dot as a filled circle on top of the line, in the same colour", () => {
+    expect(run.trace.kind).toBe("line");
+    expect(modes(run.model)).toEqual(["stroke", "fill"]);
+    expect(run.model.layers[1].color).toBe(run.model.layers[0].color);
+    expect(run.model.layers[1].loops).toMatchObject([{ closed: true, segments: [{}] }]);
+    expect(drift(run.trace, run.model)).toBeLessThan(8);
+  });
+
+  it("takes a pen width for the line alone", () => {
+    const thick = runPipeline(upload, { ...options, penWidth: 40 }, run);
+    expect(thick.model.layers.map((l) => l.strokeWidth)).toEqual([40, 0]);
+    expect(thick.model.layers[1].loops).toEqual(run.model.layers[1].loops);
+  });
+
+  it.each(["none", "golden", "grid"] as const)("exports both in this system: %s", (system) => {
+    const { model, report } = runPipeline(upload, { ...options, proportions: { ...DEFAULT_PROPORTIONS, system } }, run);
+    expect(modes(model)).toEqual(["stroke", "fill"]);
+    if (system !== "none") expect(report.onScale).toBe(report.total);
+    const style = defaultStyle(model.layers.map((l) => l.color), "solid");
+    const guides = buildGuides({ model, settings: DEFAULT_GUIDES, custom: [], hidden: new Set(), proportions: { ...DEFAULT_PROPORTIONS, system }, report });
+    const paths = [...buildLogoSvg({ model, guides, style, content: "logo", crop: "artboard" }).matchAll(/<path id="logo[^>]*>/g)].map(([tag]) => /fill="none"/.test(tag));
+    expect(paths).toEqual([true, false]);
+  });
+
+  it("can be cut into and added to like any logo", () => {
+    const { cx, cy } = run.model.shapes[run.model.layers[1].loops[0].segments[0].shape] as CircleShape;
+    const circle = (op: "add" | "cut", r: number): AddedShape => ({ id: op, kind: "circle", op, cx, cy, r });
+    expect(combineShapes(run.model, [circle("cut", 60)], { strokes: "centre" }).layers.flatMap((l) => (l.mode === "fill" ? l.loops : []))).toEqual([]);
+    const grown = combineShapes(run.model, [circle("add", 60)], { strokes: "centre" });
+    expect(modes(grown)).toEqual(["stroke", "fill"]);
+    expect(grown.layers[1].loops).toHaveLength(1);
   });
 });
 

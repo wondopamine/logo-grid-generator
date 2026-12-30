@@ -375,6 +375,68 @@ describe("fitTrace on thin parts", () => {
   });
 });
 
+describe("fitTrace on small lettering", () => {
+  const at = (x: number, y: number): Pt => ({ x, y });
+  // Twenty units high, drawn three units thick, like the tagline under a large mark.
+  const LETTERS: Record<string, Pt[]> = {
+    i: [at(0, 0), at(3, 0), at(3, 20), at(0, 20)],
+    n: [at(0, 0), at(3, 0), ...arc(7.5, 7.5, 7.5, Math.PI + 0.93, 2 * Math.PI), at(15, 7.5), at(15, 20), at(12, 20), ...arc(7.5, 7.5, 4.5, 0, -Math.PI), at(3, 7.5), at(3, 20), at(0, 20)],
+    t: [at(4, 0), at(7, 0), at(7, 5), at(11, 5), at(11, 8), at(7, 8), at(7, 20), at(4, 20), at(4, 8), at(0, 8), at(0, 5), at(4, 5)],
+    seven: [at(0, 0), at(13, 0), at(13, 3), at(5, 20), at(2, 20), at(9.5, 3), at(0, 3)],
+  };
+  /** As the tracer hands them over, with corners that the pixels have blunted. */
+  const traced = (letter: Pt[], x: number): Path => {
+    const { points } = evenly(polygon(letter.map((p) => ({ x: x + p.x, y: 500 + p.y }))), 0, 0.5);
+    const mean = (of: number[]) => of.reduce((sum, v) => sum + v, 0) / of.length;
+    return {
+      closed: true,
+      points: points.map((_, i) => {
+        const near = [-3, -2, -1, 0, 1, 2, 3].map((k) => points.at((i + k) % points.length)!);
+        return { x: mean(near.map((p) => p.x)), y: mean(near.map((p) => p.y)) };
+      }),
+    };
+  };
+  const word = Object.values(LETTERS).map((letter, i) => traced(letter, 300 + 30 * i));
+  /** The farthest that an outline is from its letter, or its letter from it. */
+  const farthest = (model: LogoModel) => {
+    const [drawn, wanted] = [model.layers[0].loops.map((loop) => sampleLoop(model, loop, 0.25)), word.map((path) => path.points)];
+    const past = (from: Pt[][], to: Pt[][]) => Math.max(...from.map((points, i) => Math.max(...points.map((p) => Math.min(...to[i].map((q) => dist(p, q)))))));
+    return Math.max(past(drawn, wanted), past(wanted, drawn));
+  };
+
+  it.each([
+    [0, 3],
+    ...[0.35, 0.5, 0.65, 0.8, 1].map((detail) => [detail, 2]),
+  ])("draws no spikes at a Detail of %d", (detail, most) => {
+    const { model } = fitTrace({ ...traceOf(word), pixelSize: 1 }, { detail });
+    expect(model.layers[0].loops).toHaveLength(word.length);
+    // A corner that the pixels have blunted lies about half a unit out.
+    expect(farthest(model)).toBeLessThan(most);
+  });
+
+  it("keeps the smallest parts, however little Detail is asked for", () => {
+    const dash = evenly(polygon([at(300, 500), at(314, 500), at(314, 501.4), at(300, 501.4)]), 0, 0.4);
+    // A dot as the tracer read it from four pixels.
+    const speck = polygon([at(452.97, 787.6), at(454.28, 786.82), at(455.79, 787.05), at(456.78, 788.12), at(456.66, 789.63), at(455.32, 790.38), at(453.8, 790.24), at(452.89, 789.14)]);
+    const { model } = fitTrace({ ...traceOf([dash, speck]), pixelSize: 1 }, { detail: 0 });
+    expect(model.layers[0].loops).toHaveLength(2);
+    model.layers[0].loops.forEach((loop, i) => {
+      const { points } = [dash, speck][i];
+      const past = sampleLoop(model, loop, 0.25).map((p) => Math.min(...points.map((q) => dist(p, q))));
+      expect(Math.max(...past)).toBeLessThan(1);
+    });
+  });
+
+  it("completes the tips of large shapes as far as ever", () => {
+    // A needle that the pixels lose 14 units before its tip, where it is a third of a unit thick.
+    const needle = [at(200, 499.84), at(700, 494), at(700, 506), at(200, 500.16)];
+    const { model } = fit([evenly(polygon(needle))]);
+    const [{ joints }] = model.layers[0].loops;
+    expect(joints).toHaveLength(3);
+    expect(Math.min(...joints.map((j) => j.x))).toBeCloseTo(186.3, 0);
+  });
+});
+
 describe("fitTrace on hand drawings", () => {
   it("still finds the three circles of a ring drawn with a wobble", () => {
     for (const seed of [1, 2, 3, 4]) {
@@ -405,6 +467,16 @@ describe("fitTrace on hand drawings", () => {
     const widths = outer.map((p) => Math.min(...inner.map((q) => dist(p, q))));
     expect(Math.min(...widths)).toBeGreaterThan(4);
     expect(Math.max(...widths)).toBeLessThan(12);
+  });
+
+  it("reads a line the same with a dot beside it", () => {
+    const line = wobbly(evenly(outlines(lineS())[0]), 5);
+    const trace = traceOf([line], { rough: true });
+    const dot = evenly({ points: arc(850, 300, 4, 0, 2 * Math.PI), closed: true }, 0, 0.8);
+    const dotted: TraceResult = { ...trace, layers: [...trace.layers, { id: "layer-1", color: "#123456", mode: "fill", strokeWidth: 0, paths: [dot] }] };
+    const [alone, beside] = [trace, dotted].map((t) => fitTrace(t, { detail: 0.6 }).model);
+    expect(beside.layers[0]).toEqual(alone.layers[0]);
+    expect(beside.layers[1].loops).toHaveLength(1);
   });
 
   it("completes a tip the pen has blunted, but not when asked to follow it exactly", () => {

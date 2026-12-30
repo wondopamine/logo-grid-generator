@@ -6,11 +6,12 @@ The outline is not a picture with circles drawn over it. It is made of the circl
 
 ## What it does
 
-- **Reads an upload.** Solid logos, drawn outlines and single-line drawings are traced and rebuilt from as few circles and lines as follow the shape. The panel says how far the result is from the upload.
+- **Reads an upload.** Solid logos, drawn outlines and single-line drawings are traced and rebuilt from as few circles and lines as follow the shape. The panel says how far the result is from the upload, and what of it was left out.
 - **Puts it on a scale.** Radii go to steps of the golden ratio, or radii and centres go to a square grid. Circles that cannot follow without breaking the shape are left alone. The panel counts what is on the scale, and on a grid it counts a circle only when its centre is on the lines too.
-- **Lets you reshape it.** Drag a circle by its edge or its centre and the outline follows. Line drawings have an adjustable line thickness, and Mirror makes both halves the same.
+- **Lets you reshape it.** Drag a circle by its edge or its centre and the outline follows. Line drawings have an adjustable line thickness. Mirror makes both halves the same, or copies the half you choose. The Original slider shows your upload through the logo.
 - **Lets you draw.** Add circles and rectangles, or cut them out. Circles you draw take a golden size or a place on the grid, and stop where they touch another shape. The pointer names a relation only while it holds.
-- **Makes overlaps.** Intersect keeps the common part of a shape and the ones it touches, such as a leaf from two circles. The result moves, mirrors, resizes and cuts as one, and other shapes stay as they are.
+- **Makes overlaps.** Intersect keeps the common part of two shapes, such as a leaf from two circles. A shape you draw with it works on the last one it touches, and everything else stays as it is. Or select several shapes and press Intersect. The result moves, turns, mirrors, resizes and cuts as one, and shapes can be put into it or taken out again.
+- **Repeats around the centre.** 3 to 12 copies, evenly spread, such as the petals of a flower.
 - **Exports** the logo, the grid, or both, as SVG or PNG.
 
 Everything runs in the browser. Uploads are not sent anywhere.

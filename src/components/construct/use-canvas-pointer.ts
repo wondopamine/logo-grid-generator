@@ -59,6 +59,8 @@ export interface DragInfo {
 
 /** Where the next shape would begin. */
 export interface StartPreview {
+  /** What it was worked out for. It means nothing on another drawing. */
+  drawing: Drawing;
   at: Pt;
   hints: SnapHint[];
 }
@@ -124,6 +126,13 @@ function edgesAt(drawing: Drawing, scene: Scene, selected: AddedShape | null, p:
   return grabs.sort((a, b) => a.distance - b.distance);
 }
 
+/** The shapes the user drew that lie around `p`, the smallest first. They can be picked up anywhere inside. A guide is only a line. */
+const insideOf = (drawing: Drawing, p: Pt): string[] =>
+  drawing.custom
+    .filter((c) => c.op !== "guide" && contains(c, p))
+    .sort((a, b) => areaOf(a) - areaOf(b))
+    .map((c) => c.id);
+
 /** The one after `id`, starting over at the end. */
 const following = (ids: string[], id: string): string => ids[(ids.indexOf(id) + 1) % ids.length];
 
@@ -139,11 +148,7 @@ function grabAt(drawing: Drawing, scene: Scene, held: string[], p: Pt, zoom: num
   const selected = target && target.kind !== "line" ? target : null;
   const fromSelected = selected ? dist(p, { x: selected.cx, y: selected.cy }) * zoom : Infinity;
 
-  // Shapes the user drew can be picked up anywhere inside. A guide is only a line.
-  const inside = drawing.custom
-    .filter((c) => c.op !== "guide" && contains(c, p))
-    .sort((a, b) => areaOf(a) - areaOf(b))
-    .map((c) => c.id);
+  const inside = insideOf(drawing, p);
   const around = wholeCircles(drawing.run.model).filter((c) => dist(p, { x: c.cx, y: c.cy }) <= c.r).map((c) => c.id);
   const middles = scene.guides
     .flatMap((item) => (item.type === "circle" && item.shapeId && findTarget(drawing, item.shapeId) ? [{ id: item.shapeId, r: item.r, d: dist(p, { x: item.cx, y: item.cy }) * zoom }] : []))
@@ -188,6 +193,16 @@ function grabAt(drawing: Drawing, scene: Scene, held: string[], p: Pt, zoom: num
   // A finger covers what it points at, so it moves the selected shape. On one that is not selected it may just as well want to pan.
   if (touch) return selection && inside.includes(selection) ? move(selection, 0) : move(inside[0], FIRM_TOUCH + 1);
   return move(inside[0], 0);
+}
+
+/**
+ * The added shape that a click with Shift is about: the topmost one, whatever is selected. Going on to
+ * the next shape underneath, as a plain click does, would add something that no one pointed at.
+ */
+function addedAt(drawing: Drawing, scene: Scene, held: string[], p: Pt, zoom: number, touch: boolean): string | null {
+  const selected = held.length === 1 ? findAdded(drawing, held[0]) : null;
+  const edges = edgesAt(drawing, scene, selected, p, REACH[touch ? "touch" : "mouse"] / zoom).map((h) => h.id);
+  return [...edges, ...insideOf(drawing, p)].find((id) => findAdded(drawing, id) !== null) ?? null;
 }
 
 const NO_GRIP: Grip = { x: 0, y: 0 };
@@ -315,11 +330,13 @@ export function useCanvasPointer({
       const context = snapContext(drawing, scene, null, reachOf(touch));
       const { at: start, hints } = startAt(tool, art, context, keysOf(event));
       session.current = { pointer: event.pointerId, kind: "draw", tool, from: at, start, context, id: null };
-      setPreview({ at: start, hints });
+      setPreview({ drawing, at: start, hints });
       return;
     }
     const region = tool === "regions" ? ((event.target as Element).getAttribute("data-region") ?? null) : null;
-    const grab = !hand && tool === "select" && drawing && scene ? grabAt(drawing, scene, held, art, view.zoom, touch) : null;
+    const found = !hand && tool === "select" && drawing && scene ? grabAt(drawing, scene, held, art, view.zoom, touch) : null;
+    const added = found && drawing && scene && (event.shiftKey || state.gathering) ? addedAt(drawing, scene, held, art, view.zoom, touch) : null;
+    const grab = found && added ? { ...found, click: added } : found;
     const target = grab && drawing ? findTarget(drawing, grab.id) : null;
     const vague = grab?.loose || (touch && grab !== null && !held.includes(grab.id) && grab.distance > FIRM_TOUCH);
     if (!drawing || !grab || !target || vague) {
@@ -350,7 +367,7 @@ export function useCanvasPointer({
     if (!current) {
       if (touch || !drawing || !scene) return;
       if (!panning && (store.tool === "circle" || store.tool === "rect")) {
-        setPreview(startAt(store.tool, art, snapContext(drawing, scene, null, reachOf(false)), keysOf(event)));
+        setPreview({ drawing, ...startAt(store.tool, art, snapContext(drawing, scene, null, reachOf(false)), keysOf(event)) });
         setCursor("crosshair");
         return;
       }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { drift, shift } from "./drift";
 import { lineS, ringWithDot } from "./fixtures";
 import { sampleLoop } from "./path";
-import { ARTWORK_SIZE, type LineShape, type LogoModel, type Loop, type TraceResult } from "./types";
+import { ARTWORK_SIZE, type LineShape, type LogoModel, type Loop, type Pt, type TraceResult } from "./types";
 
 /** A perfect tracing of `model`, moved sideways by `dx`. */
 function traceOf(model: LogoModel, dx = 0, pixelSize = 0): TraceResult {
@@ -51,6 +51,24 @@ function bars(list: Bar[]): LogoModel {
   });
   return { shapes, mirrorX: null, pairs: [], layers: [{ id: "layer-0", color: "#111111", mode: "fill", strokeWidth: 0, loops }] };
 }
+
+/** A filled shape with straight sides, its corners in the order that has the ink on the same side as in `bars`. */
+function polygon(corners: Pt[]): LogoModel {
+  const model = bars([]);
+  const n = corners.length;
+  const segments = corners.map((a, i) => {
+    const b = corners[(i + 1) % n];
+    const angle = Math.atan2(a.x - b.x, b.y - a.y);
+    model.shapes[`${i}`] = { id: `${i}`, kind: "line", angle, offset: a.x * Math.cos(angle) + a.y * Math.sin(angle) };
+    return { shape: `${i}`, dir: 1 as const };
+  });
+  const joints = corners.map((_, i) => ({ kind: "corner" as const, ...corners[(i + 1) % n] }));
+  return { ...model, layers: [{ ...model.layers[0], loops: [{ id: "0", closed: true, segments, joints }] }] };
+}
+
+/** A spike lying on its side, with its sharp tip at `tip`. One side has a bend near the tip, so the two are not sampled alike. */
+const spike = (tip: number, height = 30) =>
+  polygon([{ x: 200, y: 500 - height / 2 }, { x: tip, y: 500 }, { x: tip - 40, y: 500 + height / 20 }, { x: 200, y: 500 + height / 2 }]);
 
 describe("drift", () => {
   const model = ringWithDot();
@@ -142,6 +160,11 @@ describe("drift", () => {
     expect(drift(traceOf(thicker), line)).toBeCloseTo(15, 0);
   });
 
+  it.each([600, 601, 602, 603])("counts a sharp tip at %i, where both sides are paper", (tip) => {
+    expect(drift(traceOf(spike(tip)), spike(tip - 20))).toBeCloseTo(20, 1);
+    expect(drift(traceOf(spike(tip - 20)), spike(tip))).toBeCloseTo(20, 1);
+  });
+
   it("does not claim more than the upload's pixels can show", () => {
     expect(drift(traceOf(model, 0, 12), model)).toBe(6);
   });
@@ -165,5 +188,15 @@ describe("shift", () => {
     const thick = structuredClone(lineS());
     thick.layers[0].strokeWidth += 10;
     expect(shift(lineS(), thick)).toBeCloseTo(5, 6);
+  });
+
+  it.each([10, 30, 90])("counts the sharp tip of a spike %i units high, whichever way it moves", (height) => {
+    expect(shift(spike(600, height), spike(580, height))).toBeCloseTo(20, 1);
+    expect(shift(spike(580, height), spike(600, height))).toBeCloseTo(20, 1);
+  });
+
+  it("does not count an edge between ink and ink that is gone", () => {
+    const two = bars([{ x: 300, y: 400, width: 100, height: 200 }, { x: 400, y: 400, width: 100, height: 200 }]);
+    expect(shift(two, bars([{ x: 300, y: 400, width: 200, height: 200 }]))).toBeLessThan(0.01);
   });
 });

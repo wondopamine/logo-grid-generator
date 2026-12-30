@@ -49,9 +49,15 @@ export function Segmented<T extends string>({
 const OPS: { value: AddedOp; label: string; hint: string }[] = [
   { value: "add", label: "Add", hint: "Joins the logo" },
   { value: "cut", label: "Cut", hint: "Cuts a hole or a bite out of the logo" },
-  { value: "intersect", label: "Intersect", hint: "Keeps only what lies inside it of the shapes it touches" },
+  { value: "intersect", label: "Intersect", hint: "Keeps only what lies inside it of the last shape it touches" },
   { value: "guide", label: "Guide", hint: "Drawn for reference, does not change the logo" },
 ];
+
+/** What can be made of several shapes that are selected together. */
+export const OVERLAP_WORDS = {
+  common: { label: "Intersect", title: "Keep only what these shapes have in common" },
+  into: { label: "Put into the overlap", title: "Put these shapes into the overlap" },
+} as const;
 
 /** The same for an overlap, which is on top of the logo as a whole. */
 const WHOLE_OPS = OPS.map((op) => (op.value === "intersect" ? { ...op, hint: "Keeps only what lies inside it of everything before it" } : op));

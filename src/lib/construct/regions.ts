@@ -1,6 +1,7 @@
 /** Pen outline -> the regions it encloses, and which of them the drawer meant to be solid. */
+import { SHORTEST_STROKE, type Skeleton } from "./centerline";
 import { dist } from "./geometry";
-import { blurField, components, makeField, nearestSite, type Field } from "./raster";
+import { blurField, components, makeField, nearestSite, signedDistance, type Components, type Field } from "./raster";
 import { pathLength, traceContours } from "./contour";
 import { bridgeCurve, joinStrokes, type GraphEdge, type LineGraph } from "./stroke-graph";
 import type { Pt } from "./types";
@@ -161,8 +162,8 @@ function drawLine(cover: Field, points: Pt[], pen: number) {
   }
 }
 
-/** `cover` must have an empty border, which marks the outside. */
-export function findRegions(cover: Field, pen: number): RegionMap {
+/** The white areas that ink goes all the way round, largest first. `cover` must have an empty border, which marks the outside. */
+function enclosedAreas(cover: Field, pen: number) {
   const { width, height, data } = cover;
   const parts = components(width, height, (i) => data[i] < 0.5, false);
   const outside = parts.labels[0];
@@ -177,6 +178,13 @@ export function findRegions(cover: Field, pen: number): RegionMap {
     .map((area, p) => ({ area, p }))
     .filter(({ area, p }) => p > 0 && p !== outside && Math.sqrt(deepest[p].depth) > pen * 0.75 && area > pen * pen * 3)
     .sort((a, b) => b.area - a.area);
+  return { parts, outside, deepest, found };
+}
+
+/** `cover` must have an empty border, which marks the outside. */
+export function findRegions(cover: Field, pen: number): RegionMap {
+  const { width, height, data } = cover;
+  const { parts, outside, deepest, found } = enclosedAreas(cover, pen);
   const number = new Int32Array(parts.areas.length).fill(-1);
   number[outside] = 0;
   found.forEach(({ p }, k) => (number[p] = k + 1));
@@ -190,21 +198,222 @@ export function findRegions(cover: Field, pen: number): RegionMap {
   const x0 = Math.min(...found.map(({ p }) => parts.boxes[p].x0));
   const y0 = Math.min(...found.map(({ p }) => parts.boxes[p].y0));
   const size = Math.max(1, ...found.map(({ p }) => Math.max(parts.boxes[p].x1 - x0, parts.boxes[p].y1 - y0)));
-  const taken = new Set<string>();
+  const name = placeNames("r", { x: x0, y: y0 }, size);
   const regions = found.map(({ p, area }, k): Region => {
     const { i } = deepest[p];
     const heart = { x: (i % width) + 0.5, y: Math.floor(i / width) + 0.5 };
-    // Named after where it is, so a region keeps its name when others appear or vanish.
-    const name = `r${Math.round(((heart.x - x0) / size) * 20)}-${Math.round(((heart.y - y0) / size) * 20)}`;
-    let id = name;
-    for (let extra = 2; taken.has(id); extra++) id = `${name}-${extra}`;
-    taken.add(id);
-    return { id, label: k + 1, area, heart, solid: false };
+    return { id: name(heart), label: k + 1, area, heart, solid: false };
   });
   const map: RegionMap = { width, height, labels, open, regions };
   const solid = solidRegions(map, pen);
   regions.forEach((r) => (r.solid = solid.has(r.label)));
   return map;
+}
+
+/** Names areas after where they are, so that one keeps its name when others appear or vanish. */
+export function placeNames(prefix: string, origin: Pt, size: number): (heart: Pt) => string {
+  const taken = new Set<string>();
+  return (heart) => {
+    const name = `${prefix}${Math.round(((heart.x - origin.x) / size) * 20)}-${Math.round(((heart.y - origin.y) / size) * 20)}`;
+    let id = name;
+    for (let extra = 2; taken.has(id); extra++) id = `${name}-${extra}`;
+    taken.add(id);
+    return id;
+  };
+}
+
+/** A separate part of a drawing that was filled in, such as an eye or the dot of an i. */
+export interface SolidPart {
+  /** Its ink alone, with an empty border. Starts at (x, y) of the drawing. */
+  cover: Field;
+  x: number;
+  y: number;
+  area: number;
+  /** The point furthest from its edge. */
+  heart: Pt;
+  /** Of the widest circle that fits in. */
+  width: number;
+}
+
+/** Ink down to this share of a full stroke still joins two parts. Below that there is paper between them. */
+const JOINED = 0.3;
+/** Pixels of empty border around a part that was cut out, enough to look beyond its edge. */
+const BORDER = 3;
+/** In pen widths. Pressing harder does not make a line this wide. */
+const WIDER_THAN_LINE = 1.5;
+/** In pen widths. Lines that cross, meet in a sharp corner or were drawn twice are not this wide. */
+const SURELY_SOLID = 3;
+/** Something this many times as long as it is wide is a line of a thicker pen. */
+const LONGEST_SOLID = 3.5;
+/** Its counterpart for the area, over the width squared. It rules out rings and bent lines. */
+const LARGEST_SOLID = 3;
+
+/** In pen widths. Ink this thin, */
+const FINE = 0.6;
+/** in a part no larger than this, is lettering such as a registered mark, and no line of this pen would do for it. */
+const FINE_PRINT = 4;
+
+const sideOf = ({ cover }: SolidPart) => Math.max(cover.width, cover.height) - 2 * BORDER;
+
+/** Whether a part is about as long as it is wide, unlike a dash or a bent line. */
+export const isCompact = (part: SolidPart) => part.area <= LARGEST_SOLID * part.width ** 2 && sideOf(part) <= LONGEST_SOLID * part.width;
+
+const labelAt = (labels: Int32Array, width: number, p: Pt) => labels[Math.floor(p.y) * width + Math.floor(p.x)];
+
+function cutOut(cover: Field, labels: Int32Array, id: number, box: Components["boxes"][number]): SolidPart {
+  const [x, y] = [box.x0 - BORDER, box.y0 - BORDER];
+  const part = makeField(box.x1 - x + 1 + BORDER, box.y1 - y + 1 + BORDER);
+  for (let v = Math.max(0, -y); v < Math.min(part.height, cover.height - y); v++) {
+    for (let u = Math.max(0, -x); u < Math.min(part.width, cover.width - x); u++) {
+      const i = (v + y) * cover.width + u + x;
+      // The soft rim of the ink carries the exact place of its edge.
+      if (labels[i] === id || labels[i] === 0) part.data[v * part.width + u] = cover.data[i];
+    }
+  }
+  const toPaper = nearestSite(part.width, part.height, (i) => part.data[i] < 0.5).dist2;
+  let area = 0;
+  let deepest = 0;
+  part.data.forEach((v, i) => {
+    if (v >= 0.5) area++;
+    if (toPaper[i] > toPaper[deepest]) deepest = i;
+  });
+  const heart = { x: x + (deepest % part.width) + 0.5, y: y + Math.floor(deepest / part.width) + 0.5 };
+  // Pixel centres sit half a pixel inside the edge.
+  return { cover: part, x, y, area, heart, width: Math.max(0, 2 * Math.sqrt(toPaper[deepest]) - 1) };
+}
+
+/** A drawing as large as the one they were taken from with nothing but these parts in it. */
+export function gatherParts(parts: SolidPart[], width: number, height: number): Field {
+  const out = makeField(width, height);
+  for (const { cover, x, y } of parts) {
+    cover.data.forEach((v, i) => {
+      const u = x + (i % cover.width);
+      const o = (y + Math.floor(i / cover.width)) * width + u;
+      if (v > 0 && u >= 0 && u < width && o >= 0 && o < out.data.length) out.data[o] = Math.max(out.data[o], v);
+    });
+  }
+  return out;
+}
+
+/** The separate parts of a drawing. */
+export const patchesOf = ({ width, height, data }: Field): Components => components(width, height, (i) => data[i] > JOINED, true);
+
+const longerSide = ({ x0, y0, x1, y1 }: Components["boxes"][number]) => Math.max(x1 - x0, y1 - y0) + 1;
+
+/** Takes the parts out that `isPart` picks from those no longer than `longest`. */
+export function takeParts(cover: Field, { labels, boxes }: Components, longest: number, isPart: (part: SolidPart, id: number) => boolean): { rest: Field; parts: SolidPart[] } {
+  const taken = new Set<number>();
+  const parts = boxes.flatMap((box, id) => {
+    if (id === 0 || longerSide(box) > longest) return [];
+    const part = cutOut(cover, labels, id, box);
+    if (!isPart(part, id)) return [];
+    taken.add(id);
+    return [part];
+  });
+  if (parts.length === 0) return { rest: cover, parts };
+  return { rest: { ...cover, data: cover.data.map((v, i) => (taken.has(labels[i]) ? 0 : v)) }, parts };
+}
+
+/** What a pen left on the paper. */
+export interface PenDrawing {
+  lines: Field;
+  /** What was filled in and touches no line. Neither a middle line nor an enclosed area would show it. */
+  solids: SolidPart[];
+  /** Areas of parts below the least that was asked for, in pixels. They are in neither. */
+  crumbs: number[];
+}
+
+/** What a line drawing makes of a graph: whatever is too short for a stroke is not in it. */
+const strokesOf = ({ graph, penWidth: pen }: Skeleton) => joinStrokes(graph, pen, pen * 2.5).filter((s) => pathLength(s.points, s.closed) > SHORTEST_STROKE * pen);
+
+/** Tells lines from solid parts. `least` is the smallest area worth keeping. */
+export function splitSolids(cover: Field, skeleton: Skeleton, least: number): PenDrawing {
+  const { penWidth: pen, maxWidth } = skeleton;
+  const patches = patchesOf(cover);
+  const crumbs: number[] = [];
+  if (patches.areas.length === 2) return { lines: cover, solids: [], crumbs };
+  const drawn = new Set(strokesOf(skeleton).map(({ points }) => labelAt(patches.labels, cover.width, points[points.length >> 1])));
+  const longest = Math.max(LONGEST_SOLID * maxWidth, FINE_PRINT * pen);
+  const { rest, parts } = takeParts(cover, patches, longest, (part, id) => {
+    const isStroke = drawn.has(id);
+    if (part.area < least) {
+      if (!isStroke) crumbs.push(part.area);
+      return false;
+    }
+    if (isCompact(part) && part.width >= SURELY_SOLID * pen) return true;
+    if (part.width <= FINE * pen && sideOf(part) <= FINE_PRINT * pen) return true;
+    // Something drawn around a white area is a line, however small it is.
+    return (!isStroke || (isCompact(part) && part.width >= WIDER_THAN_LINE * pen)) && enclosedAreas(part.cover, pen).found.length === 0;
+  });
+  // With nothing else in the picture, its solid parts are the drawing.
+  const inkLeft = rest.data.reduce((sum, v) => sum + (v >= 0.5 ? 1 : 0), 0);
+  return inkLeft > crumbs.reduce((a, b) => a + b, 0) ? { lines: rest, solids: parts, crumbs } : { lines: cover, solids: [], crumbs };
+}
+
+/** In pen widths. What is left of ink this far from its edge is no line. */
+const CORE = 1.1;
+
+/**
+ * Solid parts that hang on to a line, such as the head of a pin, without that line. The `round`
+ * ones can be drawn as they are. Others may just as well be lines that lie close together.
+ */
+export function attachedSolids(lines: Field, { penWidth: pen, maxWidth }: Skeleton): { round: SolidPart[]; others: number } {
+  if (maxWidth < SURELY_SOLID * pen) return { round: [], others: 0 };
+  const { width, height } = lines;
+  const depth = signedDistance(lines);
+  const coverOf = (level: (i: number) => number): Field => {
+    const out = makeField(width, height);
+    for (let i = 0; i < out.data.length; i++) out.data[i] = Math.min(1, Math.max(0, level(i) + 0.5));
+    return out;
+  };
+  // Shrunk until all lines are gone, and grown again by as much.
+  const cores = signedDistance(coverOf((i) => depth.data[i] - CORE * pen));
+  const opened = coverOf((i) => cores.data[i] + CORE * pen);
+  const { parts } = takeParts(opened, patchesOf(opened), Infinity, (part) => part.width >= SURELY_SOLID * pen);
+  const round = parts.filter(isCompact);
+  return { round, others: parts.length - round.length };
+}
+
+/** In pen widths. Ends that run past a corner are shorter. */
+const SHORTEST_LOOSE = 4;
+
+/**
+ * How many pen lines have the same area on both sides, inside a shape or out. They enclose
+ * nothing, so nothing of them is left once the areas are filled.
+ */
+export function countLooseLines({ width, height, labels }: RegionMap, lines: Field, { graph, penWidth: pen }: Skeleton): number {
+  const label = (x: number, y: number) => (x < 0 || y < 0 || x >= width || y >= height ? 0 : labels[Math.floor(y) * width + Math.floor(x)]);
+  const reach = pen * 0.9 + 1;
+  const isLoose = (p: Pt) => {
+    const here = label(p.x, p.y);
+    return [0, 1, 2, 3, 4, 5, 6, 7].every((k) => label(p.x + reach * Math.cos((k * Math.PI) / 4), p.y + reach * Math.sin((k * Math.PI) / 4)) === here);
+  };
+  const patches = patchesOf(lines);
+  const accounted = new Set<number>();
+  let count = 0;
+  for (const { points, closed } of joinStrokes(graph, pen, pen * 2.5)) {
+    const loose = points.map(isLoose);
+    const patch = labelAt(patches.labels, width, points[points.length >> 1]);
+    if (loose.includes(false)) accounted.add(patch);
+    // A closed line is looked at from where a loose stretch begins, so that none is counted in two halves.
+    const start = closed ? Math.max(0, loose.findIndex((v, i) => v && !loose[(i || loose.length) - 1])) : 0;
+    let length = 0;
+    points.forEach((_, k) => {
+      const i = (start + k) % points.length;
+      const before = length;
+      length = loose[i] ? before + (k > 0 ? dist(points[i], points[(i || points.length) - 1]) : 0) : 0;
+      if (before >= SHORTEST_LOOSE * pen || length < SHORTEST_LOOSE * pen) return;
+      count++;
+      accounted.add(patch);
+    });
+  }
+  // Short marks that stand by themselves are lost as well.
+  patches.labels.forEach((id, i) => {
+    if (id === 0 || accounted.has(id) || lines.data[i] < 0.5) return;
+    accounted.add(id);
+    if (patches.areas[id] >= pen * pen) count++;
+  });
+  return count;
 }
 
 /**

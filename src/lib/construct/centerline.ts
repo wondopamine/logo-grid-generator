@@ -5,6 +5,9 @@ import { nearestSite, sampleField, type Field } from "./raster";
 import { bridge, joinPassing, joinStrokes, trim, type GraphEdge, type LineGraph, type Stroke } from "./stroke-graph";
 import type { Pt } from "./types";
 
+/** In pen widths. The middle line of anything shorter is too short to be a stroke. */
+export const SHORTEST_STROKE = 1.5;
+
 export interface Skeleton {
   graph: LineGraph;
   /** Typical ink width in pixels. */
@@ -227,19 +230,126 @@ export interface PenPath {
   closed: boolean;
 }
 
+/** Turns sharper than this are corners, where one line ends and the next begins. */
+const CORNER = Math.PI * 0.36;
+/** In pen widths. How far along the line its direction is looked up on either side of a corner. */
+const ARM = 3;
+/** In pen widths. The very end of a line may overlap or overshoot by this much. */
+const RAGGED = 1.2;
+/** In pen widths. Any loop smaller than this may be the hook at the end of a line. */
+const LEAST_LOOP = 12;
+
+interface Corner {
+  stroke: Stroke;
+  /** Which of its points. */
+  index: number;
+}
+
 /**
- * The strokes as smooth lines down the exact middle of the ink, in pixels,
- * plus the ink's even width. Loops that stop up to `gap` short of closing are closed.
+ * Leads loose ends that stop up to `gap` short of a corner into it, or of the place where their
+ * own line branches off another. A leaf drawn in one go comes back to its tip, where the vein
+ * starts as well: what is meant is a closed leaf and a line, and not one line that turns back
+ * on itself at the tip.
  */
-export function penPaths(cover: Field, skeleton: Skeleton, spacing: number, gap = 0): { paths: PenPath[]; width: number } {
+function meetCorners(strokes: Stroke[], pen: number, gap: number): Stroke[] {
+  if (gap === 0) return strokes;
+  const all = [...strokes];
+  for (const turned of [false, true]) {
+    for (const stroke of [...all]) {
+      if (stroke.closed || !(turned ? stroke.freeStart : stroke.freeEnd)) continue;
+      const line = turned ? reversed(stroke) : stroke;
+      const others = all.map((s) => (s === stroke ? line : s));
+      const corner = isBack(line, pen, pen + gap) ? { stroke: line, index: 0 } : nearestCorner(line, others, pen, pen + gap);
+      if (!corner) continue;
+      const at = corner.stroke.points[corner.index];
+      const led = [...trim(line.points, 0, pen * RAGGED), at];
+      const whole = { ...line, points: led, freeEnd: false };
+      const own = corner.stroke === line;
+      // Back at a corner of its own, it has gone round a shape.
+      const parts = own
+        ? [
+            { ...whole, points: led.slice(corner.index, -1), closed: true, freeStart: false },
+            ...(corner.index > 0 ? [{ ...whole, points: led.slice(0, corner.index + 1) }] : []),
+          ]
+        : [whole];
+      all.splice(all.indexOf(stroke), 1, ...parts);
+    }
+  }
+  return all;
+}
+
+const reversed = (s: Stroke): Stroke => ({ ...s, points: [...s.points].reverse(), freeStart: s.freeEnd, freeEnd: s.freeStart });
+
+/** Whether a line that branches off another one has come back to that place. */
+const isBack = ({ points, freeStart }: Stroke, pen: number, reach: number) =>
+  !freeStart && dist(points[0], points[points.length - 1]) <= reach && pathLength(points, false) >= pen * LEAST_LOOP;
+
+/** The sharpest corner within `reach` of where `line` ends. */
+function nearestCorner(line: Stroke, strokes: Stroke[], pen: number, reach: number): Corner | null {
+  const end = line.points[line.points.length - 1];
+  // The points lie a pixel apart.
+  const arm = Math.round(pen * ARM);
+  let best: Corner | null = null;
+  let sharpest = CORNER;
+  for (const stroke of strokes) {
+    const { points } = stroke;
+    const last = points.length - (stroke === line ? Math.round(pen * LEAST_LOOP) : arm);
+    for (let index = arm; index < last; index++) {
+      const at = points[index];
+      if (dist(at, end) > reach) continue;
+      const [before, after] = [points[index - arm], points[index + arm]];
+      const [from, to] = [Math.atan2(at.y - before.y, at.x - before.x), Math.atan2(after.y - at.y, after.x - at.x)];
+      const turn = Math.abs(Math.atan2(Math.sin(to - from), Math.cos(to - from)));
+      if (turn <= sharpest) continue;
+      sharpest = turn;
+      best = { stroke, index };
+    }
+  }
+  return best;
+}
+
+/**
+ * Leads a stroke straight on underneath solid parts of the drawing. Their middle has pulled it
+ * out of its way there. Null for one that is nothing but the middle of such a part.
+ */
+function passUnder(stroke: Stroke, solid: Field, pen: number): Stroke | null {
+  const { points, closed } = stroke;
+  const isOut = (p: Pt) => sampleField(solid, p.x, p.y) < 0.5;
+  const first = points.findIndex(isOut);
+  if (first < 0) return null;
+  const line = closed ? [...points.slice(first), ...points.slice(0, first), points[first]] : points;
+  const out: Pt[] = [];
+  let from = 0;
+  for (let i = Math.max(1, line.findIndex(isOut)); i < line.length; i++) {
+    if (isOut(line[i])) continue;
+    const back = line.findIndex((p, k) => k > i && isOut(p));
+    if (back < 0) break;
+    // Just outside of the part, too, the line is not where it was drawn.
+    const before = trim(line.slice(from, i), 0, Math.min(pen, (i - from) / 3));
+    const after = trim(line.slice(back), Math.min(pen, (line.length - back) / 3), 0);
+    out.push(...before, ...bridge(before, after, pen));
+    from = back + Math.ceil(Math.min(pen, (line.length - back) / 3));
+    i = from;
+  }
+  out.push(...line.slice(from));
+  return { ...stroke, points: closed ? out.slice(0, -1) : out };
+}
+
+/**
+ * The strokes as smooth lines down the exact middle of the ink, in pixels, plus the ink's even
+ * width. Loops that stop up to `gap` short of closing are closed. `solid` parts of the drawing
+ * that hang on to its lines do not bend them.
+ */
+export function penPaths(cover: Field, skeleton: Skeleton, spacing: number, gap = 0, solid: Field | null = null): { paths: PenPath[]; width: number } {
   const pen = skeleton.penWidth;
   const strokes = joinStrokes(skeleton.graph, pen, pen * 2.5)
-    .filter((s) => pathLength(s.points, s.closed) > pen * 1.5)
+    .filter((s) => pathLength(s.points, s.closed) > pen * SHORTEST_STROKE)
     .map((s) => meetEnds(s, pen, gap));
   const widths: number[] = [];
-  const paths = strokes.map((stroke) => {
+  const centred = strokes.flatMap((stroke) => {
     const rough = smoothPath(resamplePath(stroke.points, stroke.closed, 1), stroke.closed, Math.max(3, Math.round(pen * 0.7)), Math.max(1.2, pen * 0.1));
-    return { stroke, points: centreInInk(cover, rough, stroke.closed, pen, widths) };
+    const line = { ...stroke, points: centreInInk(cover, rough, stroke.closed, pen, widths) };
+    return (solid ? passUnder(line, solid, pen) : line) ?? [];
   });
   widths.sort((a, b) => a - b);
   const width = widths.length ? widths[widths.length >> 1] : pen;
@@ -248,13 +358,14 @@ export function penPaths(cover: Field, skeleton: Skeleton, spacing: number, gap 
   const limit = Math.max(1.2, pen * 0.1);
   return {
     width,
-    paths: paths.map(({ stroke, points }) => {
+    // Not before the lines are centred: on its way into a corner a line runs through the ink of others.
+    paths: meetCorners(centred, pen, gap).map(({ points, closed, freeStart, freeEnd }) => {
       let line = points;
-      if (!stroke.closed) {
-        if (stroke.freeEnd) line = reachEnd(cover, line, width);
-        if (stroke.freeStart) line = reachEnd(cover, [...line].reverse(), width).reverse();
+      if (!closed) {
+        if (freeEnd) line = reachEnd(cover, line, width);
+        if (freeStart) line = reachEnd(cover, [...line].reverse(), width).reverse();
       }
-      return { points: smoothPath(resamplePath(line, stroke.closed, spacing), stroke.closed, reach, limit), closed: stroke.closed };
+      return { points: smoothPath(resamplePath(line, closed, spacing), closed, reach, limit), closed };
     }),
   };
 }
@@ -263,9 +374,9 @@ export function penPaths(cover: Field, skeleton: Skeleton, spacing: number, gap 
 function meetEnds(stroke: Stroke, pen: number, gap: number): Stroke {
   const { points } = stroke;
   if (gap === 0 || stroke.closed || !stroke.freeStart || !stroke.freeEnd) return stroke;
-  if (dist(points[0], points[points.length - 1]) > pen + gap || pathLength(points, false) < pen * 12) return stroke;
+  if (dist(points[0], points[points.length - 1]) > pen + gap || pathLength(points, false) < pen * LEAST_LOOP) return stroke;
   // Drop the very ends, which may overlap or overshoot, and lead one into the other.
-  const line = trim(points, pen * 1.2, pen * 1.2);
+  const line = trim(points, pen * RAGGED, pen * RAGGED);
   return { ...stroke, closed: true, freeStart: false, freeEnd: false, points: [...line, ...bridge(line, line, pen)] };
 }
 

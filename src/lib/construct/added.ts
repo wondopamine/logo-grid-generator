@@ -122,7 +122,7 @@ export function rectLabel({ width, height }: AddedRect, { system }: ProportionOp
 const isPill = (rect: AddedRect) => Math.min(rect.width, rect.height) / 2 - cornerRadius(rect) <= EXACT;
 
 /** Whether the sides run along the grid. */
-const isUpright = ({ angle }: AddedRect) => Math.abs(Math.sin(2 * angle)) < 1e-4;
+export const isUpright = ({ angle }: AddedRect) => Math.abs(Math.sin(2 * angle)) < 1e-4;
 
 /** A quarter turn swaps width and height. */
 const isOnEnd = ({ angle }: AddedRect) => Math.abs(Math.sin(angle)) > 0.5;
@@ -203,13 +203,19 @@ export function circleOnScale({ cx, cy, r }: Omit<CircleShape, "id">, options: P
   return options.system === "grid" ? { r: size, cx: onHalfLine(cx, unit), cy: onHalfLine(cy, unit) } : { r: size };
 }
 
-/** Whether a reflection of `shape` about `x` would land on the shape itself. */
-export function isSymmetric(shape: AddedShape, x: number): boolean {
-  if (Math.abs(shape.cx - x) > EXACT) return false;
+/** Whether two shapes lie exactly on each other, whatever they do to the logo. */
+export function sameForm(a: AddedShape, b: AddedShape): boolean {
+  const same = (...pairs: [number, number][]) => pairs.every(([v, w]) => Math.abs(v - w) <= 2 * EXACT);
+  if (!same([a.cx, b.cx], [a.cy, b.cy])) return false;
+  if (a.kind === "circle" || b.kind === "circle") return a.kind === "circle" && b.kind === "circle" && same([a.r, b.r]);
+  if (!same([a.width, b.width], [a.height, b.height], [cornerRadius(a), cornerRadius(b)])) return false;
   // A rectangle looks the same after half a turn, a square after a quarter.
-  const turns = shape.kind === "rect" ? (2 * shape.angle) / (Math.abs(shape.width - shape.height) < EXACT ? Math.PI / 2 : Math.PI) : 0;
+  const turns = (a.angle - b.angle) / (Math.abs(a.width - a.height) < EXACT ? Math.PI / 2 : Math.PI);
   return Math.abs(turns - Math.round(turns)) < 1e-4;
 }
+
+/** Whether a reflection of `shape` about `x` would land on the shape itself. */
+export const isSymmetric = (shape: AddedShape, x: number): boolean => sameForm(shape, reflected(shape, x));
 
 /** Reflected left to right about the upright line at `x`. */
 export function reflected(shape: AddedShape, x: number): AddedShape {

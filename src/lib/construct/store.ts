@@ -2,17 +2,17 @@
 import { create } from "zustand";
 import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
 import { asCircle, circleOnScale, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
-import { combineShapes, NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
+import { NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
 import { clamp } from "./geometry";
-import { blockOf, freeId, isWaiting, moveInOrder, settleIntersect, tidy, ungroup, withCopies, without, type Stack } from "./groups";
+import { blockOf, blocksOf, freeId, hasImage, isWaiting, joinWaiting, loose, moveInOrder, overlap, overlapKind, settleIntersect, takeOut, tidy, ungroup, withCopies, without, type Stack } from "./groups";
 import { DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
-import { modelBounds } from "./path";
 import { reshape } from "./reshape";
 import { EXACT, goldenStep, stepFrom } from "./scale";
 import { centreOf } from "./scene";
 import { applyTheme, defaultStyle, THEMES } from "./themes";
+import { balanceOf, inkMiddle, leanOf, middleOf, turned } from "./together";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
 import type {
   CircleShape,
@@ -134,11 +134,19 @@ export interface StudioState {
   setOp: (op: AddedOp) => void;
   /** Takes the overlap apart that `id` belongs to, so that its intersecting shapes work on the whole logo. */
   release: (id: string) => void;
+  /** Takes one shape out of its overlap. */
+  takeOut: (id: string) => void;
+  /** Keeps what these shapes have in common, or puts them into the overlap that is among them. */
+  overlap: (ids: Ids) => void;
   snapToScale: (id: string) => void;
   /** With `mirrored`, the copy lands on the other side of the centre line. */
   duplicate: (ids: Ids, mirrored?: boolean) => void;
   /** Moves shapes sideways until what is left of them sits on the centre line. */
   centre: (ids: Ids) => void;
+  /** Turns shapes as one until the middle of the second lies this way from that of the first. */
+  turn: (ids: Ids, angle: number) => void;
+  /** Repeats shapes around the centre of the drawing until there are `count` of them, evenly spread. */
+  repeatAround: (ids: Ids, count: number) => void;
   /** Later shapes act on what the earlier ones left. `whole` moves the group that `id` belongs to. */
   reorder: (id: string, direction: 1 | -1, whole?: boolean) => void;
   /** Deletes added shapes, or hides a circle the logo is built from. */
@@ -269,19 +277,7 @@ const EDITS_LOST = "This reads your upload again, so the changes you made to its
 
 const round = (v: number) => Math.round(v * 10) / 10;
 
-function middleOf(shapes: AddedShape[]): { x: number; y: number } {
-  // A turned rectangle reaches no further than its corners.
-  const reach = (s: AddedShape) => (s.kind === "circle" ? s.r : Math.hypot(s.width, s.height) / 2);
-  const middle = (at: (s: AddedShape) => number) => (Math.min(...shapes.map((s) => at(s) - reach(s))) + Math.max(...shapes.map((s) => at(s) + reach(s)))) / 2;
-  return { x: middle((s) => s.cx), y: middle((s) => s.cy) };
-}
-
-/** Halfway between the left and right end of what these shapes draw, or of the shapes themselves when they draw nothing. */
-function inkMiddle(shapes: AddedShape[], { groups }: Drawing): number {
-  const kept = combineShapes({ shapes: {}, layers: [], mirrorX: null, pairs: [] }, shapes, { strokes: "outline", groups });
-  const { x, width } = modelBounds(kept);
-  return width > 0 ? x + width / 2 : middleOf(shapes).x;
-}
+const turnedPatch = (shape: AddedShape): AddedPatch => ({ cx: shape.cx, cy: shape.cy, ...(shape.kind === "rect" && { angle: shape.angle }) });
 
 /** Lets the browser draw the busy state before the main thread is taken up. */
 function afterPaint(run: () => void, wait = 0): () => void {
@@ -329,6 +325,9 @@ function blankDrawing(): Drawing {
   };
 }
 
+/** Filled areas can only be chosen while there are some. */
+const toolFor = (tool: Tool, { run }: Drawing): Tool => (tool === "regions" && (run.trace.kind !== "outline" || run.trace.regions.length === 0) ? "select" : tool);
+
 export const useStudio = create<StudioState>()((set, get) => {
   let gesture: Gesture | null = null;
   let cancelRun: (() => void) | null = null;
@@ -370,7 +369,7 @@ export const useStudio = create<StudioState>()((set, get) => {
   const recompute = () => {
     cancelRun?.();
     cancelRun = null;
-    const { drawing, options, selection, also } = get();
+    const { drawing, options, selection, also, tool } = get();
     if (!drawing) return;
     const started = performance.now();
     try {
@@ -380,7 +379,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const follow = (id: string) => (anew && id in drawing.run.model.shapes ? successor(drawing.run.model.shapes[id], run.model) : [id]);
       const next = { ...drawing, run, hidden: anew ? new Set([...drawing.hidden].flatMap(follow)) : drawing.hidden };
       const lost = isEdited((gesture?.before ?? drawing).run) && !isEdited(run);
-      set({ drawing: next, busy: null, notice: lost ? { text: EDITS_LOST, tone: "info" } : null, selection: selection && (follow(selection)[0] ?? null), also: selection ? also : [] });
+      set({ drawing: next, busy: null, notice: lost ? { text: EDITS_LOST, tone: "info" } : null, selection: selection && (follow(selection)[0] ?? null), also: selection ? also : [], tool: toolFor(tool, next) });
       set(selectedIn(next));
     } catch (error) {
       set({
@@ -454,6 +453,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       drawing: entry.drawing,
       options: entry.drawing.run.options,
       ...selectedIn(entry.drawing),
+      tool: toolFor(s.tool, entry.drawing),
       hover: null,
       notice: null,
       status: `${verb}: ${entry.label}`,
@@ -464,15 +464,22 @@ export const useStudio = create<StudioState>()((set, get) => {
     const { drawing } = get();
     if (!drawing || !gesture) return;
     const custom = drawing.custom.map((c) => (patches[c.id] ? patchAdded(c, limited(patches[c.id])) : c));
-    const [id, ...others] = Object.keys(patches);
-    const shape = custom.find((c) => c.id === id);
-    const old = findAdded(gesture.before, id);
+    const { custom: start, groups } = gesture.before;
+    const old = new Map(start.map((s) => [s.id, s]));
     // An intersecting shape looks for what it works on while it is drawn, and for as long as it has not found anything.
-    if (others.length === 0 && shape?.op === "intersect" && (!old || isWaiting(gesture.before.custom, old))) {
-      const { custom: start, groups } = gesture.before;
-      const list = old ? start.map((c) => (c.id === id ? shape : c)) : [...start, shape];
-      patchDrawing(settleIntersect({ custom: list, groups }, id, drawing.run.model));
-    } else patchDrawing({ custom });
+    const seeking = custom.filter((s) => s.op === "intersect" && (!old.has(s.id) || isWaiting(start, old.get(s.id)!)));
+    if (seeking.length === 0) {
+      patchDrawing({ custom });
+      return;
+    }
+    // Always from the overlaps there were at the start, so that passing over a shape leaves no trace.
+    const now = new Map(custom.map((s) => [s.id, s]));
+    const asBefore = ({ id, group }: AddedShape): AddedShape => ({ ...loose(now.get(id)!), ...(group && { group }) });
+    const list = [...start.map(asBefore), ...custom.filter((s) => !old.has(s.id)).map(loose)];
+    const moved = Object.keys(patches);
+    const own = seeking.filter((s) => moved.includes(s.id));
+    const settled = own.reduce((stack, s) => settleIntersect(stack, s.id, drawing.run.model), { custom: list, groups } as Stack);
+    patchDrawing(joinWaiting(settled, moved));
   };
 
   /** One hand edit, applied to the model on screen. */
@@ -683,7 +690,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const shape: AddedShape = { ...added, id: freeId(drawing.custom), op };
       const place = () => {
         const { custom, groups, run } = get().drawing!;
-        patchDrawing(settleIntersect({ custom: [...custom, shape], groups }, shape.id, run.model));
+        patchDrawing(joinWaiting(settleIntersect({ custom: [...custom, shape], groups }, shape.id, run.model), [shape.id]));
       };
       if (gesture && !gesture.closing) place();
       else change(`Add ${nameOf(shape)}`, false, place);
@@ -714,7 +721,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         const { custom, groups, run } = get().drawing!;
         const stack = { custom: custom.map((c) => (c.id === shape.id ? { ...c, op } : c)), groups };
         // Within a group it already has something to work on.
-        patchDrawing(op === "intersect" && !shape.group ? settleIntersect(stack, shape.id, run.model) : tidy(stack));
+        patchDrawing(op === "intersect" && !shape.group ? settleIntersect(stack, shape.id, run.model) : joinWaiting(tidy(stack), [shape.id]));
       });
     },
     release: (id) => {
@@ -722,6 +729,23 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (!drawing || !findAdded(drawing, id)?.group) return;
       change("Take overlap apart", false, () => patchDrawing(ungroup(get().drawing!, id)));
       set({ selection: id, also: [], notice: { tone: "info", text: "Intersect now keeps only what lies inside it of everything drawn before it." } });
+    },
+    takeOut: (id) => {
+      const { drawing } = get();
+      const next = drawing && takeOut(drawing, id);
+      if (!next || next === drawing) return;
+      change("Take shape out of an overlap", false, () => patchDrawing({ custom: next.custom, groups: next.groups }));
+      set({ selection: id, also: [] });
+    },
+    overlap: (ids) => {
+      settle();
+      const { drawing } = get();
+      const list = [ids].flat();
+      if (!drawing || !overlapKind(drawing.custom, list)) return;
+      const { custom, groups } = overlap(drawing, list);
+      change("Make overlap", false, () => patchDrawing({ custom, groups }));
+      const [first, ...others] = blockOf(custom, list.find((id) => findAdded(drawing, id)?.op !== "guide")!).map((s) => s.id);
+      set({ selection: first, also: others, gathering: false, status: "Overlap made" });
     },
     snapToScale: (id) => {
       const { drawing, options, setShape } = get();
@@ -747,13 +771,22 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (shapes.length === 0) return;
       // The line that is drawn on the canvas, and that shapes snap to.
       const { x: axis } = centreOf(drawing.run);
-      if (mirrored && shapes.every((s) => isSymmetric(s, axis))) {
-        set({ notice: { tone: "info", text: `${shapes.length === 1 ? "This shape is" : "These shapes are"} already the same on both sides of the centre line.` } });
-        return;
+      const wanted = new Set(shapes.map((s) => s.id));
+      if (mirrored) {
+        // What has its reflection already would only be doubled.
+        for (const block of blocksOf(drawing.custom)) {
+          const part = block.filter((s) => wanted.has(s.id));
+          const there = part.length === block.length ? hasImage(drawing, block, (s) => reflected(s, axis)) : part.every((s) => isSymmetric(s, axis));
+          if (there) for (const s of part) wanted.delete(s.id);
+        }
+        if (wanted.size === 0) {
+          const one = name !== "shapes";
+          const same = shapes.every((s) => isSymmetric(s, axis));
+          set({ notice: { tone: "info", text: same ? `${one ? `This ${name} is` : "These shapes are"} already the same on both sides of the centre line.` : `The mirror image of ${one ? `this ${name}` : "these shapes"} is already there.` } });
+          return;
+        }
       }
-      const { copies, ...stack } = withCopies(drawing, new Set(shapes.map((s) => s.id)), (s) =>
-        mirrored ? reflected(s, axis) : { ...s, cx: s.cx + COPY_OFFSET, cy: s.cy + COPY_OFFSET },
-      );
+      const { copies, ...stack } = withCopies(drawing, wanted, (s) => (mirrored ? reflected(s, axis) : { ...s, cx: s.cx + COPY_OFFSET, cy: s.cy + COPY_OFFSET }), mirrored);
       change(`${mirrored ? "Mirror" : "Duplicate"} ${name}`, false, () => patchDrawing({ custom: stack.custom, groups: stack.groups }));
       set({ selection: copies[0], also: copies.slice(1), hover: null, tool: "select", status: mirrored ? "Mirrored copy added" : "Copy added" });
     },
@@ -763,9 +796,45 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (!drawing) return;
       const { shapes, name } = addedAmong(drawing, ids);
       if (shapes.length === 0) return;
-      const shift = centreOf(drawing.run).x - inkMiddle(shapes, drawing);
+      const shift = centreOf(drawing.run).x - inkMiddle(shapes).x;
       if (Math.abs(shift) < UNSEEN) return;
       change(`Centre ${name}`, false, () => moveAdded(Object.fromEntries(shapes.map((s) => [s.id, { cx: s.cx + shift }]))));
+    },
+    turn: (ids, angle) => {
+      const { drawing, setShapes } = get();
+      if (!drawing) return;
+      const { shapes, name } = addedAmong(drawing, ids);
+      const lean = leanOf(shapes);
+      if (lean === null) return;
+      const about = balanceOf(shapes);
+      setShapes(Object.fromEntries(shapes.map((s) => [s.id, turnedPatch(turned(s, about, angle - lean))])), `Turn ${name}`);
+    },
+    repeatAround: (ids, count) => {
+      settle();
+      const { drawing } = get();
+      if (!drawing) return;
+      const wanted = new Set(addedAmong(drawing, ids).shapes.map((s) => s.id));
+      const blocks = blocksOf(drawing.custom).filter((block) => block.some((s) => wanted.has(s.id)));
+      if (blocks.length === 0) return;
+      const centre = centreOf(drawing.run);
+      const all = blocks.flat().map((s) => s.id);
+      let stack: Stack = drawing;
+      for (let i = 1; i < count; i++) {
+        const next = (s: AddedShape) => turned(s, centre, (2 * Math.PI * i) / count);
+        // What looks the same from there would only be doubled.
+        const fresh = blocks.filter((block) => !hasImage(stack, block, next)).flat();
+        if (fresh.length === 0) continue;
+        const { copies, ...more } = withCopies(stack, new Set(fresh.map((s) => s.id)), next, true);
+        stack = more;
+        all.push(...copies);
+      }
+      if (stack === drawing) {
+        set({ notice: { tone: "info", text: "This is already the same all the way around the centre." } });
+        return;
+      }
+      const { custom, groups } = stack;
+      change("Repeat around the centre", false, () => patchDrawing({ custom, groups }));
+      set({ selection: all[0], also: all.slice(1), hover: null, tool: "select", status: `${all.length - blocks.flat().length} shapes added` });
     },
     reorder: (id, direction, whole = false) => {
       const { drawing } = get();
