@@ -18,7 +18,7 @@ import { exportSvg, saveExport, type ExportKind } from "./export-drawing";
 
 const EXPORTS: { kind: ExportKind; label: string; note: string }[] = [
   { kind: "logo-svg", label: "Logo SVG", note: "Solid shapes, no grid" },
-  { kind: "both-svg", label: "Logo + grid SVG", note: "The construction sheet, as shown" },
+  { kind: "both-svg", label: "Logo + grid SVG", note: "The logo and its guides, as shown" },
   { kind: "grid-svg", label: "Grid only SVG", note: "Transparent background" },
   { kind: "both-png", label: "Logo + grid PNG", note: "The same, 2000 × 2000 pixels" },
   { kind: "logo-png", label: "Logo PNG", note: "Solid shapes, transparent background" },

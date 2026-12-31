@@ -6,19 +6,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { clamp } from "@/lib/construct/geometry";
 import { sceneOf, type Scene } from "@/lib/construct/scene";
-import { isUpright, ownerOf } from "@/lib/construct/added";
+import { isOnLines, isUpright, ownerOf } from "@/lib/construct/added";
 import { addedLoop } from "@/lib/construct/combine";
 import { blockOf, overlapKind } from "@/lib/construct/groups";
 import { touchInLogo } from "@/lib/construct/hit-test";
 import type { SnapKind } from "@/lib/construct/snap";
 import { chosen, chosenGroup, findAdded, findCircle, isBlank, isOnAxis, useStudio, type Drawing, type DrawTool, type Tool } from "@/lib/construct/store";
 import { accentOf, contrast, themeOf } from "@/lib/construct/themes";
-import type { LineShape, Pt, Shape } from "@/lib/construct/types";
+import { inkMiddle } from "@/lib/construct/together";
+import { ARTWORK_SIZE, type LineShape, type Pt, type Shape } from "@/lib/construct/types";
 import { cn } from "@/lib/utils";
 
 import { OpSwitch, OVERLAP_WORDS, Range } from "./controls";
 import { CircleHandles, CropMarks, GuideLayer, LogoLayers, RectHandles, RegionLayer, ShapeHighlight, SnapLayer, StartMark } from "./drawing-layers";
-import { focusIsByKeyboard, isTaken } from "./keyboard";
+import { focusIsByKeyboard, isTaken, moveLostFocus } from "./keyboard";
 import { placedShape, useCanvasPointer, type DragInfo } from "./use-canvas-pointer";
 import { deleteShapes } from "./use-shortcuts";
 import { actualSize, fitView, viewBox, zoomAt, type Size, type View } from "./view";
@@ -111,6 +112,9 @@ const SNAP_WORDS: Record<Exclude<SnapKind, "scale" | "ratio" | "grid">, string> 
   "through-center": "Through the centre",
 };
 
+/** Of two shapes of which at least one was cut away there. */
+const GUIDES_TOUCH = "Guides touch";
+
 /** The circles and lines that `id` stands for: a shape of the upload, an added shape with all its sides, or one side of it. */
 function partsOf(drawing: Drawing, id: string): Shape[] {
   const added = findAdded(drawing, ownerOf(id));
@@ -126,20 +130,29 @@ function isGuide({ custom, groups }: Drawing, id: string): boolean {
 }
 
 /** At most two relations fit beside the pointer; the rest is drawn as lines. The scale has its own label. */
-function snapWords({ hints, id, part }: DragInfo, drawing: Drawing, scene: Scene): string {
+function snapWords({ hints, id, part, crew }: DragInfo, drawing: Drawing, scene: Scene): string {
   const lines = new Set(hints.flatMap(({ axis }) => axis ?? []));
   const added = findAdded(drawing, id);
+  const { options } = drawing.run;
+  const onGrid = added !== null && isOnLines(added, { ...options.proportions, system: "grid" }, ARTWORK_SIZE / options.proportions.divisions);
   // The sides of a turned rectangle are not on the grid, wherever its middle is. Neither is a circle of any size.
   const middle = (part === "center" && added?.kind !== "rect") || (added?.kind === "rect" && !isUpright(added));
   const words = hints.flatMap(({ kind, ratio, shapeId }) => {
     if (kind === "scale") return [];
+    // What else the shape under the pointer lines up with is not true of all that move along.
+    if (crew && kind !== "axis" && kind !== "tangent") return [];
     if (kind === "ratio") return [ratio === 1 ? "Square" : "Golden rectangle"];
-    if (kind === "grid") return [`${middle ? "Centre on" : "On"} ${lines.size > 1 ? "the grid" : "a grid line"}`];
+    if (kind === "grid") {
+      const place = lines.size < 2 ? "a grid line" : middle || onGrid ? "the grid" : "two grid lines";
+      return [`${middle ? "Centre on" : "On"} ${place}`];
+    }
     // Shapes that were cut into are still drawn whole. Where they are only drawn, nothing touches in the logo.
     const drawn = kind !== "tangent" || !shapeId || isGuide(drawing, id) || isGuide(drawing, ownerOf(shapeId)) || touchInLogo(scene.skeleton, partsOf(drawing, id), partsOf(drawing, shapeId));
-    return [drawn ? SNAP_WORDS[kind] : "Guides touch, not the logo"];
+    return [drawn ? SNAP_WORDS[kind] : GUIDES_TOUCH];
   });
-  return [...new Set(words)].slice(0, 2).join(", ");
+  const said = new Set(words);
+  if (said.has(SNAP_WORDS.tangent)) said.delete(GUIDES_TOUCH);
+  return [...said].slice(0, 2).join(", ");
 }
 
 const whole = (v: number) => String(Number(v.toFixed(1)));
@@ -154,16 +167,21 @@ function PointerLabel({ drag, scene, drawing, size }: { drag: DragInfo; scene: S
   if (circle && drag.part === "rim") text = `R ${circle.r.toFixed(1)}`;
   else if (added?.kind === "rect" && drag.part === "side") text = `${whole(added.width)} × ${whole(added.height)}`;
   else if (added?.kind === "rect" && drag.part === "turn") text = `${whole((added.angle * 180) / Math.PI)}°`;
-  else if (position) text = `X ${position.cx.toFixed(0)}  Y ${position.cy.toFixed(0)}`;
+  else if (position) {
+    const { x, y } = drag.crew ? inkMiddle(drawing.custom.filter((s) => drag.crew!.includes(s.id))) : { x: position.cx, y: position.cy };
+    text = `X ${x.toFixed(0)}  Y ${y.toFixed(0)}`;
+  }
   const line = drawing.run.model.shapes[drag.id];
   if (line?.kind === "line") text = linePosition(line);
   const words = isOnAxis(drawing, drag.id) && drag.part === "center" ? "Mirror keeps it on the centre line" : snapWords(drag, drawing, scene);
   const onScale = drag.hints.some((h) => h.kind === "scale" || h.kind === "ratio");
-  const flip = drag.at.x > size.width - 260;
+  // On the left of the pointer near the right end, and always whole: a percentage is about the label's own width.
+  const { x } = drag.at;
+  const left = x > size.width - 260 ? `max(8px, ${x - 16}px - 100%)` : `max(8px, min(${x + 16}px, ${size.width - 8}px - 100%))`;
   return (
     <div
       className="pointer-events-none absolute top-0 left-0 z-20 flex items-center gap-2 rounded-lg bg-[var(--slate-1)] px-2.5 py-1.5 font-mono text-[13px] whitespace-pre text-[var(--slate-12)] shadow-lg"
-      style={{ transform: `translate(${drag.at.x + (flip ? -16 : 16)}px, ${clamp(drag.at.y - 44, 8, size.height - 48)}px) translateX(${flip ? "-100%" : "0"})` }}
+      style={{ transform: `translate(${left}, ${clamp(drag.at.y - 44, 8, size.height - 48)}px)` }}
     >
       {sizing && scene.scaled && step ? (
         <span className={cn("rounded px-1", onScale ? "bg-[var(--lime-9)] text-[var(--lime-1)]" : "text-[var(--lime-11)]")}>{step}</span>
@@ -327,7 +345,18 @@ function ShapeActions({ ids, name, drawing }: { ids: string[]; name: string; dra
     { label: `Delete ${name}`, title: "Delete (Del)", icon: <Trash2 />, run: () => deleteShapes(ids), always: true },
   ];
   return actions.map(({ label, title, icon, run, always }) => (
-    <Button key={title} variant="ghost" size="icon" className={cn(FLOAT_BUTTON, "px-0", !always && "@max-[379px]:hidden")} aria-label={label} title={title} onClick={run}>
+    <Button
+      key={title}
+      variant="ghost"
+      size="icon"
+      className={cn(FLOAT_BUTTON, "px-0", !always && "@max-[379px]:hidden")}
+      aria-label={label}
+      title={title}
+      onClick={() => {
+        run();
+        moveLostFocus(`#shape-${ids[0]} button`);
+      }}
+    >
       {icon}
     </Button>
   ));

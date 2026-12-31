@@ -10,6 +10,7 @@ import {
   moveCircle,
   moveLine,
   moveRect,
+  moveTogether,
   resizeCircle,
   resizeRect,
   snapContext,
@@ -26,6 +27,7 @@ import { isShown, sceneOf, type Scene } from "@/lib/construct/scene";
 import type { SnapContext, SnapHint } from "@/lib/construct/snap";
 import { chosen, findAdded, findCircle, FIRST_CIRCLE, FIRST_RECT, useStudio, type Drawing, type DrawTool, type NewShape } from "@/lib/construct/store";
 import { snapRadius } from "@/lib/construct/proportions";
+import { inkMiddle } from "@/lib/construct/together";
 import { PHI, type CircleShape, type LineShape, type Pt, type ShapePatch } from "@/lib/construct/types";
 
 import { toArt, turnHandle, viewWith, type Size, type View } from "./view";
@@ -50,6 +52,8 @@ type Target = CircleShape | LineShape | AddedRect;
 export interface DragInfo {
   id: string;
   part: DragPart;
+  /** All that move along with it, when it is not alone. */
+  crew?: string[];
   /** Where the pointer is, in screen pixels. */
   at: Pt;
   resisting: boolean;
@@ -78,6 +82,8 @@ type Session = { pointer: number } & (
       click: string | null;
       /** Every shape that moves along with `target`, itself included, where they were at the start. */
       crew: AddedShape[];
+      /** The middle of what they draw. */
+      middle: Pt | null;
       moved: boolean;
       context: SnapContext | null;
     }
@@ -351,7 +357,7 @@ export function useCanvasPointer({
     const crew = held.length > 1 && held.includes(grab.id) ? drawing.custom.filter((s) => held.includes(s.id)) : whole ? block : [];
     const now = click === grab.id && !held.includes(grab.id) && !event.shiftKey && !state.gathering;
     if (now) pick(grab.id);
-    session.current = { pointer: event.pointerId, kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, click: now ? null : click, crew, moved: false, context: null };
+    session.current = { pointer: event.pointerId, kind: "shape", from: at, art, target, part: grab.part, grip: grab.grip ?? NO_GRIP, click: now ? null : click, crew, middle: null, moved: false, context: null };
   };
 
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
@@ -421,15 +427,15 @@ export function useCanvasPointer({
     }
     // What a shape can catch on is settled when the drag starts. The logo may shift along with it, and chasing that would make it tremble.
     const context = (current.context ??= snapContext(drawing, sceneOf(drawing), together ? crew.map((s) => s.id) : target.id, reachOf(touch)));
-    const { patch, hints } = aim(current, own, art, context, keysOf(event));
     if (together && target.kind !== "line") {
-      const to = patch as AddedPatch;
-      const [dx, dy] = [(to.cx ?? target.cx) - target.cx, (to.cy ?? target.cy) - target.cy];
+      const { patch, hints } = moveTogether(target, (current.middle ??= inkMiddle(crew)), current.art, art, context, keysOf(event));
+      const [dx, dy] = [patch.cx - target.cx, patch.cy - target.cy];
       store.dragShapes(Object.fromEntries(crew.map((s) => [s.id, { cx: s.cx + dx, cy: s.cy + dy }])));
-      setDrag({ id: target.id, part, at, resisting: false, hints });
+      setDrag({ id: target.id, part, crew: crew.map((s) => s.id), at, resisting: false, hints });
       setCursor("move");
       return;
     }
+    const { patch, hints } = aim(current, own, art, context, keysOf(event));
     const followed = store.dragShape(target.id, patch);
     const now = useStudio.getState().drawing;
     const circle = own || !now ? null : findCircle(now, target.id);

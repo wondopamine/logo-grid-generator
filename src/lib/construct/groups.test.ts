@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { reflected } from "./added";
 import type { AddedOp, AddedShape } from "./combine";
 import { combineShapes } from "./combine";
-import { blocksOf, canTakeOut, hasImage, isWaiting, joinWaiting, moveInOrder, overlap, overlapKind, settleIntersect, takeOut, tidy, ungroup, withCopies, without, type Stack } from "./groups";
+import { blocksOf, canTakeOut, cutsBehind, hasImage, isThere, isWaiting, joinWaiting, moveInOrder, overlap, overlapKind, settleIntersect, takeOut, tidy, ungroup, withCopies, without, type Stack } from "./groups";
 import { modelBounds } from "./path";
 import type { LogoModel } from "./types";
 
@@ -69,6 +69,16 @@ describe("what an intersecting shape works on", () => {
     expect(layout(joinWaiting(stack(...waiting.custom.slice(0, 2), circle("a", 900)), ["a"]))).toBe("z [i] a");
   });
 
+  it("is not taken for what it lay over all along, nor for another intersecting shape", () => {
+    const before = stack(circle("a", 550), circle("i", 500, "intersect", "overlap-1"));
+    const moved = stack({ ...before.custom[0], cx: 551 }, before.custom[1]);
+    expect(joinWaiting(moved, ["a"], before)).toBe(moved);
+    const far = stack({ ...before.custom[0], cx: 900 }, before.custom[1]);
+    expect(layout(joinWaiting(moved, ["a"], far))).toBe("[a i]");
+    const next = stack(circle("i", 500, "intersect", "overlap-1"), circle("a", 550, "add", "g"), circle("b", 560, "intersect", "g"));
+    expect(joinWaiting(next, ["b"])).toBe(next);
+  });
+
   it("leaves a finished overlap alone when there is a loose shape to work on", () => {
     const s = settleIntersect(stack(circle("a", 450, "add", "g"), circle("b", 500, "intersect", "g"), circle("c", 520), circle("i", 560, "intersect")), "i", NOTHING);
     expect(layout(s)).toBe("[a b] [c i]");
@@ -76,7 +86,16 @@ describe("what an intersecting shape works on", () => {
 
   it("works on the upload when it touches nothing that was added", () => {
     const s = settleIntersect(stack(circle("a", 900), circle("i", 500, "intersect")), "i", DISC);
-    expect(layout(s)).toBe("a i");
+    // Before the added shape, so that this one stays whole.
+    expect(layout(s)).toBe("i a");
+  });
+
+  it("waits inside a hole, whatever cut it", () => {
+    const hole = [circle("a", 450, "add", "g"), circle("b", 550, "intersect", "g")];
+    const inside: AddedShape = { ...circle("i", 500, "intersect"), r: 10 } as AddedShape;
+    for (const custom of [[circle("c", 500, "cut"), inside], [circle("body", 500), circle("c", 500, "cut"), inside]]) expect(layout(settleIntersect(stack(...custom), "i", DISC))).toMatch(/\[i\]$/);
+    for (const custom of [[...hole, inside], [circle("body", 500), ...hole, inside]]) expect(layout(settleIntersect({ custom, groups: { g: "cut" } }, "i", DISC))).toMatch(/\[i\]$/);
+    expect(layout(settleIntersect({ custom: [circle("body", 500), ...hole, inside], groups: { g: "guide" } }, "i", DISC))).toBe("[body i] [a b]");
   });
 
   it("takes an added shape before the upload beneath it", () => {
@@ -210,6 +229,27 @@ describe("copies", () => {
     const known = blocksOf(s.custom).map((block) => hasImage(s, block, (c) => reflected(c, 500)));
     // The cut on the right has nothing on the left that cuts. The overlap lies on the line, though neither of its circles does.
     expect(known).toEqual([true, true, true, false, true]);
+  });
+
+  it("knows a twin within an overlap, and that a copy of its intersecting shape would copy all of it", () => {
+    const over = (c: AddedShape) => reflected(c, 475);
+    const twins = stack(circle("a", 450, "add", "g"), circle("b", 500, "add", "g"), circle("i", 475, "intersect", "g"));
+    expect(isThere(twins, twins.custom, new Set(["a"]), over)).toBe(true);
+    expect(isThere(stack(...leaf), leaf, new Set(["added-2"]), over)).toBe(true);
+    expect(isThere(twins, twins.custom, new Set(["a"]), (c) => reflected(c, 480))).toBe(false);
+  });
+
+  it("puts cuts behind an overlap when they reach a copy of it, and otherwise leaves them in it", () => {
+    const hole: AddedShape = { id: "h", kind: "circle", op: "cut", group: "overlap-1", cx: 480, cy: 500, r: 20 };
+    const s = stack(leaf[0], hole, leaf[1], circle("z", 900));
+    const ids = new Set(["added-1", "added-2", "h"]);
+    const by = (dx: number) => (c: AddedShape) => ({ ...c, cx: c.cx + dx });
+    expect(layout(cutsBehind(s, ids, [by(300), by(60)]))).toBe("[added-1 added-2] h z");
+    expect(cutsBehind(s, ids, [by(300)])).toBe(s);
+    expect(cutsBehind({ ...s, groups: { "overlap-1": "cut" } }, ids, [by(60)]).custom).toBe(s.custom);
+    // What is added after the cut would be cut as well.
+    const filled = stack(leaf[0], hole, { ...leaf[0], id: "added-3" }, leaf[1]);
+    expect(cutsBehind(filled, new Set([...ids, "added-3"]), [by(60)])).toBe(filled);
   });
 
   it("copies several shapes in their order", () => {

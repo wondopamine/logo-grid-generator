@@ -489,6 +489,20 @@ describe("shapes on top of an upload", () => {
   });
 });
 
+describe("intersecting an upload", () => {
+  it("crops the upload and leaves what was added elsewhere whole", () => {
+    const box = () => modelBounds(sceneOf(state().drawing!).model);
+    const { x, y, width } = box();
+    state().addShape({ kind: "circle", cx: x - 100, cy: 500, r: 40 });
+    state().select(null);
+    state().setOp("intersect");
+    state().addShape({ kind: "circle", cx: x + width / 2, cy: y, r: 100 });
+    expect(box().x).toBeCloseTo(x - 140, 3);
+    expect(box().x + box().width).toBeLessThan(x + width - 50);
+    expect(state().drawing!.custom.map((c) => [c.op, c.group])).toEqual([["intersect", undefined], ["add", undefined]]);
+  });
+});
+
 describe("overlaps", () => {
   const circle = (cx: number, cy = 500, r = 100): NewShape => ({ kind: "circle", cx, cy, r });
   const box = () => {
@@ -732,6 +746,89 @@ describe("overlaps", () => {
     expect(state().past).toHaveLength(steps);
     state().undo();
     expect(state().drawing!.custom).toHaveLength(2);
+  });
+
+  it("grows around the point it goes around, also with an odd number", () => {
+    for (const count of [3, 5]) {
+      state().openBlank();
+      nextOp("add");
+      const petal = state().addShape(circle(500, 330, 75))!;
+      state().repeatAround([petal], count);
+      state().stepSize(chosen(state()), 1);
+      const { custom } = state().drawing!;
+      for (const s of custom) expect(Math.hypot(s.cx - 500, s.cy - 500)).toBeCloseTo(170 * PHI, 3);
+    }
+  });
+
+  it("looks the same in every copy, also where the copies cross its holes", () => {
+    const [a, b] = leaf(500);
+    state().setShapes({ [a]: { cy: 420 }, [b]: { cy: 420 } }, "Move shapes");
+    state().select(null);
+    state().setOp("cut");
+    const hole = state().addShape(circle(500, 470, 20))!;
+    state().overlap([a, b, hole]);
+    expect(state().drawing!.custom.every((c) => c.group === "overlap-1")).toBe(true);
+    state().repeatAround([a], 4);
+    const { custom } = state().drawing!;
+    expect(custom).toHaveLength(12);
+    expect(custom.slice(-4).map((c) => [c.op, c.group])).toEqual(Array(4).fill(["cut", undefined]));
+    expect(state().notice!.text).toMatch(/every copy looks the same/);
+    state().undo();
+    expect(state().drawing!.custom.every((c) => c.group === "overlap-1")).toBe(true);
+  });
+
+  it("does not start by itself where an intersecting shape was left lying over another shape", () => {
+    nextOp("add");
+    const big = state().addShape(circle(500, 500, 200))!;
+    const small = state().addShape(circle(850, 500, 100))!;
+    nextOp("intersect");
+    const idle = state().addShape(circle(750, 500, 100))!;
+    state().removeShape(small);
+    const whole = [300, 300, 700, 700];
+    expect(box()).toEqual(whole);
+    const by = (dx: number, ...ids: string[]) => state().setShapes(Object.fromEntries(ids.map((id) => [id, { cx: findCircle(state().drawing!, id)!.cx + dx }])), "Move shapes");
+    by(1, big, idle);
+    by(-1, big);
+    expect(box()).toEqual(whole);
+    nextOp("intersect");
+    state().addShape(circle(100, 100, 30));
+    expect(box()).toEqual(whole);
+    // Moved by itself, it is meant for what it is put over.
+    by(-1, idle);
+    expect(box()[0]).toBeGreaterThan(600);
+  });
+
+  it("gets to work when a shape that takes its size from the scale grows into it", () => {
+    nextOp("add");
+    const a = state().addShape(circle(400, 500, 100))!;
+    nextOp("intersect");
+    state().addShape(circle(610, 500, 100));
+    expect(box()).toEqual([300, 400, 500, 600]);
+    state().snapToScale(a);
+    expect(findCircle(state().drawing!, a)!.r).toBeGreaterThan(110);
+    expect(box()[0]).toBeCloseTo(510, 0);
+  });
+
+  it("adds no second circle on top of a twin in the same overlap", () => {
+    nextOp("add");
+    const [a, b] = [400, 600].map((x) => state().addShape(circle(x))!);
+    nextOp("intersect");
+    const i = state().addShape(circle(500, 500, 150))!;
+    state().overlap([a, b, i]);
+    for (const id of [a, i]) {
+      state().duplicate(id, true);
+      expect(state().drawing!.custom).toHaveLength(3);
+    }
+  });
+
+  it("says what became of it when its last intersecting shape does something else", () => {
+    const [a, b] = leaf(500);
+    state().select(a, [b]);
+    state().setOp("cut");
+    state().select(b);
+    state().setOp("add");
+    expect(state().drawing!.custom.map((c) => c.op)).toEqual(["cut", "cut"]);
+    expect(state().notice!.text).toMatch(/no overlap left.*cut out/);
   });
 
   it("counts no shape that is still waiting, and no square as golden", () => {

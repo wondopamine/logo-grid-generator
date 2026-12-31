@@ -216,6 +216,22 @@ export function moveRect(rect: AddedRect, from: Pt, p: Pt, ctx: SnapContext, key
   return { patch: { cx: x, cy: y }, hints };
 }
 
+/**
+ * Several shapes that move as one, held by one of them. That one catches on things as it would alone. On the
+ * centre lines it is the whole that counts: `middle` is that of all they draw together.
+ */
+export function moveTogether(held: CircleShape | AddedRect, middle: Pt, from: Pt, p: Pt, ctx: SnapContext, keys: Keys): Aim<{ cx: number; cy: number }> {
+  const { center } = ctx;
+  // Where the one that is held has to be for the whole to be centred. A strict grid has places of its own for it.
+  const its = center && !ctx.strictGrid ? { x: held.cx + center.x - middle.x, y: held.cy + center.y - middle.y } : undefined;
+  const own = { ...ctx, center: its, centerForMiddle: true };
+  const { patch, hints } = held.kind === "circle" ? moveCircle(held, true, from, p, own, keys) : moveRect(held, from, p, own, keys);
+  if (!center || keys.free) return { patch, hints };
+  const now = { x: middle.x + patch.cx - held.cx, y: middle.y + patch.cy - held.cy };
+  const centred = Math.abs(now.x - center.x) < EXACT || Math.abs(now.y - center.y) < EXACT;
+  return { patch, hints: [...(centred ? [{ kind: "axis" as const, from: now, to: center }] : []), ...hints.filter((h) => h.kind !== "axis")] };
+}
+
 /** Pull one side or corner while the opposite one stays where it is. */
 export function resizeRect(
   rect: AddedRect,

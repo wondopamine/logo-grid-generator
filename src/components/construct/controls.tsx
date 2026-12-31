@@ -210,7 +210,7 @@ export function SwitchField({
   );
 }
 
-/** A number that is applied on Enter, on leaving the field, or with the arrow keys. */
+/** A number that is applied on Enter, on leaving the field, or with the arrow keys. Escape leaves it as it was. */
 export function NumberInput({
   label,
   name,
@@ -229,6 +229,7 @@ export function NumberInput({
   onChange: (value: number) => void;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const dropped = useRef(false);
   const shown = String(Number(value.toFixed(precision)));
 
   /** The number in the field, or null while there is nothing new in it. */
@@ -237,7 +238,8 @@ export function NumberInput({
     return draft === null || draft.trim() === "" || !Number.isFinite(next) ? null : next;
   };
   const apply = () => {
-    const next = typed();
+    const next = dropped.current ? null : typed();
+    dropped.current = false;
     setDraft(null);
     // Compared with what was shown: leaving the field must not round a value that was never touched.
     if (next !== null && Math.abs(next - Number(shown)) >= 0.5 * 10 ** -precision) onChange(Math.max(min, next));
@@ -258,8 +260,9 @@ export function NumberInput({
         onFocus={(event) => event.target.select()}
         onBlur={apply}
         onKeyDown={(event) => {
-          if (event.key === "Enter") apply();
-          if (event.key === "Escape") setDraft(null);
+          // Leaving the field applies what is in it, and gives the keys back to the drawing.
+          if (event.key === "Escape") dropped.current = true;
+          if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
             event.preventDefault();
             const step = (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1);

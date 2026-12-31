@@ -4,7 +4,7 @@ import { ARTBOARD, ARTWORK_SIZE, PHI, TraceError } from "./types";
 import { asCircle, circleOnScale, isSymmetric, onScale, patchAdded, reflected, type AddedPatch } from "./added";
 import { NEW_LAYER_COLOR, type AddedOp, type AddedShape } from "./combine";
 import { clamp } from "./geometry";
-import { blockOf, blocksOf, freeId, hasImage, isWaiting, joinWaiting, loose, moveInOrder, overlap, overlapKind, settleIntersect, takeOut, tidy, ungroup, withCopies, without, type Stack } from "./groups";
+import { blockOf, blocksOf, cutsBehind, freeId, hasImage, isThere, isWaiting, joinWaiting, loose, moveInOrder, overlap, overlapKind, settleIntersect, takeOut, tidy, ungroup, withCopies, without, type Stack } from "./groups";
 import { DEFAULT_GUIDES } from "./guides";
 import { adoptEdit, dropEdits, isEdited, relabel, runPipeline, type PipelineOptions, type PipelineRun } from "./pipeline";
 import { DEFAULT_PROPORTIONS, snapRadius } from "./proportions";
@@ -12,7 +12,7 @@ import { reshape } from "./reshape";
 import { EXACT, goldenStep, stepFrom } from "./scale";
 import { centreOf } from "./scene";
 import { applyTheme, defaultStyle, THEMES } from "./themes";
-import { balanceOf, inkMiddle, leanOf, middleOf, turned } from "./together";
+import { balanceOf, inkMiddle, leanOf, turned } from "./together";
 import { DEFAULT_TRACE_OPTIONS } from "./trace";
 import type {
   CircleShape,
@@ -277,6 +277,11 @@ const EDITS_LOST = "This reads your upload again, so the changes you made to its
 
 const round = (v: number) => Math.round(v * 10) / 10;
 
+/** Copies of these shapes should all look the same, also where they cross. A pen draws the edge of a cut too, so on a line logo the cuts stay in their overlap. */
+const forCopies = (drawing: Drawing, ids: ReadonlySet<string>, changes: ((shape: AddedShape) => AddedShape)[]): Stack =>
+  drawing.run.model.layers.some((layer) => layer.mode === "stroke") ? drawing : cutsBehind(drawing, ids, changes);
+const CUTS_BEHIND: Notice = { tone: "info", text: "The cuts now follow their overlaps in the list, so that every copy looks the same." };
+
 const turnedPatch = (shape: AddedShape): AddedPatch => ({ cx: shape.cx, cy: shape.cy, ...(shape.kind === "rect" && { angle: shape.angle }) });
 
 /** Lets the browser draw the busy state before the main thread is taken up. */
@@ -477,9 +482,10 @@ export const useStudio = create<StudioState>()((set, get) => {
     const asBefore = ({ id, group }: AddedShape): AddedShape => ({ ...loose(now.get(id)!), ...(group && { group }) });
     const list = [...start.map(asBefore), ...custom.filter((s) => !old.has(s.id)).map(loose)];
     const moved = Object.keys(patches);
-    const own = seeking.filter((s) => moved.includes(s.id));
+    // One that moves along with other shapes is not being put over anything.
+    const own = moved.some((id) => now.get(id)?.op === "add") ? [] : seeking.filter((s) => moved.includes(s.id));
     const settled = own.reduce((stack, s) => settleIntersect(stack, s.id, drawing.run.model), { custom: list, groups } as Stack);
-    patchDrawing(joinWaiting(settled, moved));
+    patchDrawing(joinWaiting(settled, moved, gesture.before));
   };
 
   /** One hand edit, applied to the model on screen. */
@@ -654,7 +660,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           return;
         }
         const factor = (system === "golden" ? PHI ** goldenStep(options.proportions) : FREE_STEP) ** direction;
-        const middle = middleOf(shapes);
+        const middle = balanceOf(shapes);
         if (shapes.some((s) => (s.kind === "circle" ? s.r : Math.min(s.width, s.height)) * factor < MIN_RADIUS)) return;
         const grown = (s: AddedShape): AddedPatch => ({
           cx: middle.x + (s.cx - middle.x) * factor,
@@ -723,6 +729,8 @@ export const useStudio = create<StudioState>()((set, get) => {
         // Within a group it already has something to work on.
         patchDrawing(op === "intersect" && !shape.group ? settleIntersect(stack, shape.id, run.model) : joinWaiting(tidy(stack), [shape.id]));
       });
+      const now = findAdded(get().drawing!, shape.id)?.op;
+      if (now !== op) set({ notice: { tone: "info", text: `Without Intersect there is no overlap left. Its shapes are on their own again and ${now === "cut" ? "each is cut out" : "stay guides"}.` } });
     },
     release: (id) => {
       const { drawing } = get();
@@ -752,9 +760,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const { unit } = drawing?.run.report ?? { unit: 0 };
       const added = drawing && findAdded(drawing, id);
       if (added) {
-        change("Snap to scale", false, () =>
-          patchDrawing({ custom: get().drawing!.custom.map((c) => (c.id === id ? onScale(c, options.proportions, unit) : c)) }),
-        );
+        change("Snap to scale", false, () => moveAdded({ [id]: onScale(added, options.proportions, unit) }));
         return;
       }
       const circle = drawing && findCircle(drawing, id);
@@ -772,13 +778,10 @@ export const useStudio = create<StudioState>()((set, get) => {
       // The line that is drawn on the canvas, and that shapes snap to.
       const { x: axis } = centreOf(drawing.run);
       const wanted = new Set(shapes.map((s) => s.id));
+      const image = (s: AddedShape): AddedShape => (mirrored ? reflected(s, axis) : { ...s, cx: s.cx + COPY_OFFSET, cy: s.cy + COPY_OFFSET });
       if (mirrored) {
         // What has its reflection already would only be doubled.
-        for (const block of blocksOf(drawing.custom)) {
-          const part = block.filter((s) => wanted.has(s.id));
-          const there = part.length === block.length ? hasImage(drawing, block, (s) => reflected(s, axis)) : part.every((s) => isSymmetric(s, axis));
-          if (there) for (const s of part) wanted.delete(s.id);
-        }
+        for (const block of blocksOf(drawing.custom)) if (isThere(drawing, block, wanted, image)) for (const { id } of block) wanted.delete(id);
         if (wanted.size === 0) {
           const one = name !== "shapes";
           const same = shapes.every((s) => isSymmetric(s, axis));
@@ -786,8 +789,10 @@ export const useStudio = create<StudioState>()((set, get) => {
           return;
         }
       }
-      const { copies, ...stack } = withCopies(drawing, wanted, (s) => (mirrored ? reflected(s, axis) : { ...s, cx: s.cx + COPY_OFFSET, cy: s.cy + COPY_OFFSET }), mirrored);
+      const from = mirrored ? forCopies(drawing, wanted, [image]) : drawing;
+      const { copies, ...stack } = withCopies(from, wanted, image, mirrored);
       change(`${mirrored ? "Mirror" : "Duplicate"} ${name}`, false, () => patchDrawing({ custom: stack.custom, groups: stack.groups }));
+      if (from !== drawing) set({ notice: CUTS_BEHIND });
       set({ selection: copies[0], also: copies.slice(1), hover: null, tool: "select", status: mirrored ? "Mirrored copy added" : "Copy added" });
     },
     centre: (ids) => {
@@ -813,14 +818,16 @@ export const useStudio = create<StudioState>()((set, get) => {
       settle();
       const { drawing } = get();
       if (!drawing) return;
-      const wanted = new Set(addedAmong(drawing, ids).shapes.map((s) => s.id));
-      const blocks = blocksOf(drawing.custom).filter((block) => block.some((s) => wanted.has(s.id)));
-      if (blocks.length === 0) return;
+      // An overlap goes around as a whole.
+      const wanted = new Set(addedAmong(drawing, ids).shapes.flatMap((s) => blockOf(drawing.custom, s.id)).map((s) => s.id));
       const centre = centreOf(drawing.run);
+      const turns = Array.from({ length: count - 1 }, (_, i) => (s: AddedShape) => turned(s, centre, (2 * Math.PI * (i + 1)) / count));
+      const from = forCopies(drawing, wanted, turns);
+      const blocks = blocksOf(from.custom).filter((block) => wanted.has(block[0].id));
+      if (blocks.length === 0) return;
       const all = blocks.flat().map((s) => s.id);
-      let stack: Stack = drawing;
-      for (let i = 1; i < count; i++) {
-        const next = (s: AddedShape) => turned(s, centre, (2 * Math.PI * i) / count);
+      let stack = from;
+      for (const next of turns) {
         // What looks the same from there would only be doubled.
         const fresh = blocks.filter((block) => !hasImage(stack, block, next)).flat();
         if (fresh.length === 0) continue;
@@ -828,12 +835,13 @@ export const useStudio = create<StudioState>()((set, get) => {
         stack = more;
         all.push(...copies);
       }
-      if (stack === drawing) {
+      if (stack === from) {
         set({ notice: { tone: "info", text: "This is already the same all the way around the centre." } });
         return;
       }
       const { custom, groups } = stack;
       change("Repeat around the centre", false, () => patchDrawing({ custom, groups }));
+      if (from !== drawing) set({ notice: CUTS_BEHIND });
       set({ selection: all[0], also: all.slice(1), hover: null, tool: "select", status: `${all.length - blocks.flat().length} shapes added` });
     },
     reorder: (id, direction, whole = false) => {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { confirmed, drawnCircle, drawnRect, moveCircle, moveRect, resizeCircle, resizeRect, snapContext, startAt, turnRect, type Keys } from "./aim";
+import { confirmed, drawnCircle, drawnRect, moveCircle, moveRect, moveTogether, resizeCircle, resizeRect, snapContext, startAt, turnRect, type Keys } from "./aim";
 import { toLocal } from "./added";
 import { addedLoop, type AddedRect, type AddedShape } from "./combine";
 import { ringWithDot, roundedSquare } from "./fixtures";
@@ -483,6 +483,52 @@ describe("several shapes that move as one", () => {
     expect(known([ids[0]])).toEqual(new Set(ids.slice(1)));
     expect(known(ids.slice(0, 2))).toEqual(new Set([ids[2]]));
     expect(known(ids)).toEqual(new Set());
+  });
+
+  describe("find the centre lines by the middle of the whole", () => {
+    const held: CircleShape = { id: "h", kind: "circle", cx: 300, cy: 330, r: 100 };
+    /** Of a leaf that has another circle to its right. */
+    const middle = { x: 360, y: 330 };
+    const center = { x: 500, y: 500 };
+    const by = (dx: number, dy: number, k = keys, over: Partial<SnapContext> = {}) => moveTogether(held, middle, o, { x: dx, y: dy }, ctx({ shapes: [], center, ...over }), k);
+    const words = ({ hints }: { hints: SnapHint[] }) => hints.map((h) => h.kind);
+
+    it("from both sides, across and down", () => {
+      for (const off of [-7, 0, 7]) {
+        const { patch, hints } = by(140 + off, 60);
+        expect(patch).toEqual({ cx: 440, cy: 390 });
+        expect(hints).toEqual([{ kind: "axis", from: { x: 500, y: 390 }, to: center }]);
+        expect(by(60, 170 + off).patch).toEqual({ cx: 360, cy: 500 });
+        expect(by(140 + off, 170 - off).patch).toEqual({ cx: 440, cy: 500 });
+      }
+      // The middle of the one that is held means nothing.
+      expect(by(203, 60)).toEqual({ patch: { cx: 503, cy: 390 }, hints: [] });
+    });
+
+    it("and touch something on the way there", () => {
+      const { patch, hints } = by(143, 96, keys, { shapes: [{ ...a, cx: 640, cy: 430 }] });
+      expect(patch.cx).toBeCloseTo(440, 9);
+      expect(patch.cy).toBeCloseTo(430, 9);
+      expect(hints.map((h) => h.kind)).toEqual(["axis", "tangent", "aligned"]);
+    });
+
+    it("not by the side of a rectangle", () => {
+      const rect: AddedRect = { id: "added-9", op: "add", kind: "rect", cx: 300, cy: 330, width: 100, height: 60, radius: 0, angle: 0 };
+      const to = (dx: number) => moveTogether(rect, middle, o, { x: dx, y: 60 }, ctx({ shapes: [], center }), keys);
+      expect(to(143)).toMatchObject({ patch: { cx: 440, cy: 390 }, hints: [{ kind: "axis" }] });
+      expect(to(193)).toEqual({ patch: { cx: 493, cy: 390 }, hints: [] });
+      expect(to(93)).toEqual({ patch: { cx: 393, cy: 390 }, hints: [] });
+    });
+
+    it("unless told not to, or on a grid with places of its own", () => {
+      expect(by(143, 60, free)).toEqual({ patch: { cx: 443, cy: 390 }, hints: [] });
+      expect(by(143, 60, straight).patch).toEqual({ cx: 440, cy: 330 });
+      expect(by(60, 143, straight).patch.cx).toBe(300);
+      const grid = { module: 40, strictGrid: true };
+      expect(by(143, 60, keys, grid).patch).toEqual({ cx: 460, cy: 380 });
+      expect(words(by(143, 60, keys, grid))).toEqual(["grid", "grid"]);
+      expect(words(moveTogether(held, { x: 340, y: 330 }, o, { x: 163, y: 60 }, ctx({ shapes: [], center, ...grid }), keys))).toEqual(["axis", "grid", "grid"]);
+    });
   });
 });
 

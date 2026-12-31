@@ -49,6 +49,8 @@ export interface SnapContext {
   tolerance: number;
   /** Centre lines of the composition. */
   center?: Pt;
+  /** They are meant for the middle of a shape only, not for its sides. */
+  centerForMiddle?: boolean;
   /** Square grid, lines passing through (500, 500). */
   module?: number;
   /** Everything goes to the grid that does not catch on something nearer. */
@@ -307,7 +309,7 @@ const UPRIGHT = 1e-6;
 
 function marksFor(axis: Axis, value: number, edge: boolean, ctx: SnapContext): Mark[] {
   const marks: Mark[] = [];
-  if (ctx.center) marks.push({ v: ctx.center[axis], kind: "axis", rank: 1, to: ctx.center });
+  if (ctx.center && !(edge && ctx.centerForMiddle)) marks.push({ v: ctx.center[axis], kind: "axis", rank: 1, to: ctx.center });
   for (const a of anchorsOf(ctx)) marks.push({ v: a[axis], kind: "aligned", rank: edge ? 3 : 2, shapeId: a.id, to: a });
   for (const s of ctx.shapes) {
     if (s.kind === "circle") {

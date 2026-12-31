@@ -387,6 +387,7 @@ function ConstructionSection({ drawing }: { drawing: Drawing }) {
                 onChange={(value) => setGuides({ maxCircles: value }, true)}
                 onCommit={endGesture}
               />
+              {custom.some((c) => c.kind === "circle") ? <Note>Circles you added always show and are not counted here.</Note> : null}
             </div>
           ) : null}
         </fieldset>
@@ -592,6 +593,7 @@ function RepeatRow({ ids, onDone }: { ids: string[]; onDone: () => void }) {
           onClick={() => {
             repeatAround(ids, count);
             onDone();
+            moveLostFocus(`#shape-${ids[0]} button`);
           }}
         >
           {count}
@@ -634,10 +636,15 @@ function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing:
   const several = ids.length > 1;
   const kind = overlapKind(drawing.custom, ids);
   const [id] = ids;
+  /** Some of these select something else, and the buttons that were used go with the old selection. */
+  const keepingFocus = (act: () => void) => {
+    act();
+    moveLostFocus(`#shape-${id} button`);
+  };
   const stuck = (direction: 1 | -1) => moveInOrder(drawing, id, direction, whole).custom === drawing.custom;
   const actions = [
-    { name: "Duplicate", icon: <Copy />, run: () => duplicate(ids) },
-    { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => duplicate(ids, true) },
+    { name: "Duplicate", icon: <Copy />, run: () => keepingFocus(() => duplicate(ids)) },
+    { name: "Mirrored copy", icon: <FlipHorizontal2 />, run: () => keepingFocus(() => duplicate(ids, true)) },
     { name: "Put on the centre line", icon: <AlignCenterVertical />, run: () => centre(ids) },
     ...(several
       ? [
@@ -657,7 +664,7 @@ function AddedActions({ ids, drawing, whole = false }: { ids: string[]; drawing:
   return (
     <>
       {kind ? (
-        <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" title={OVERLAP_WORDS[kind].title} onClick={() => overlap(ids)}>
+        <Button variant="outline" className="h-8 w-full text-[13px] max-[899px]:h-10" title={OVERLAP_WORDS[kind].title} onClick={() => keepingFocus(() => overlap(ids))}>
           <SquaresIntersect />
           {OVERLAP_WORDS[kind].label}
         </Button>
@@ -720,8 +727,11 @@ function TakeOutButton({ id }: { id: string }) {
 /** What an intersecting shape works on. That cannot be seen from the shape alone. */
 function IntersectNote({ shape, drawing }: { shape: AddedShape; drawing: Drawing }) {
   if (shape.op !== "intersect") return null;
-  if (isWaiting(drawing.custom, shape)) return <Note>It has nothing to work on yet, so it changes nothing. Move it over a shape.</Note>;
-  if (!shape.group) return <Note>Keeps only what lies inside it of everything drawn before it.</Note>;
+  if (isWaiting(drawing.custom, shape)) return <Note>It belongs to no shape yet, so it changes nothing. Move it over the one it should work on.</Note>;
+  if (!shape.group) {
+    if (drawing.custom.slice(0, drawing.custom.indexOf(shape)).some((s) => s.op !== "guide")) return <Note>Keeps only what lies inside it of everything drawn before it.</Note>;
+    return <Note>{isBlank(drawing) ? "Nothing is drawn before it, so it changes nothing." : "Keeps only what lies inside it of your upload."}</Note>;
+  }
   const block = blockOf(drawing.custom, shape.id);
   const before = block.slice(0, block.findIndex((s) => s.id === shape.id));
   if (!before.some((s) => s.op === "add")) return <Note>It comes first in this overlap, so it changes nothing.</Note>;
@@ -742,7 +752,7 @@ function AddedValues({ shape, drawing }: { shape: AddedShape; drawing: Drawing }
       />
       <IntersectNote shape={shape} drawing={drawing} />
       {shape.kind === "circle" ? <CircleValues circle={shape} /> : <RectValues rect={shape} />}
-      <div className="flex gap-1.5">
+      <div className="flex flex-wrap gap-1.5">
         <SnapButton id={shape.id} drawing={drawing} />
         {canTakeOut(drawing.custom, shape) ? <TakeOutButton id={shape.id} /> : null}
       </div>
